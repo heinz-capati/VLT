@@ -1,0 +1,182 @@
+const phpFormatter = new Intl.NumberFormat('en-PH', {
+  style: 'currency',
+  currency: 'PHP',
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+const shortDateFormatter = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+});
+
+const phpWholeFormatter = new Intl.NumberFormat('en-PH', {
+  style: 'currency',
+  currency: 'PHP',
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 0,
+});
+
+export function formatPHP(amount) {
+  return phpFormatter.format(Number(amount || 0));
+}
+
+export function formatTickerPHP(amount) {
+  const num = Number(amount || 0);
+  if (Math.abs(num - Math.round(num)) < 0.005) {
+    return phpWholeFormatter.format(Math.round(num));
+  }
+  return phpFormatter.format(num);
+}
+
+export function getPhpValue(account) {
+  return Number(account?.balance || 0) * Number(account?.fx_rate || 1);
+}
+
+export function formatCurrency(amount, currency = 'PHP') {
+  const num = Number(amount || 0);
+  const code = String(currency || 'PHP').trim().toUpperCase();
+  if (code === 'PHP') {
+    return phpFormatter.format(num);
+  }
+  const decimals = code === 'VND' || code === 'JPY' ? 0 : 2;
+  try {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: code,
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals,
+    }).format(num);
+  } catch {
+    return `${num.toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })} ${code}`;
+  }
+}
+
+export function formatPct(value) {
+  const num = Number(value || 0);
+  const fixed = Math.abs(num).toFixed(1);
+  if (num < 0) return `-${fixed}%`;
+  return `+${fixed}%`;
+}
+
+export function getLocalDateString(date = new Date()) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function addDaysLocal(baseDate, deltaDays) {
+  const d =
+    typeof baseDate === 'string'
+      ? new Date(`${baseDate}T00:00:00`)
+      : new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate());
+  d.setDate(d.getDate() + deltaDays);
+  return getLocalDateString(d);
+}
+
+export function getNextMonth15th(fromDate = new Date()) {
+  const year = fromDate.getFullYear();
+  const month = fromDate.getMonth();
+  const next = new Date(year, month + 1, 15);
+  return getLocalDateString(next);
+}
+
+const fullDateFormatter = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+});
+
+export function formatShortDate(isoDate) {
+  if (!isoDate) return '';
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(isoDate);
+  if (!match) return isoDate;
+  const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  return shortDateFormatter.format(date);
+}
+
+export function getCurrentYearMonth(date = new Date()) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  return `${year}-${month}`;
+}
+
+const SHORT_CATEGORIES = {
+  'Living & Daily Burn': 'Daily',
+  'Mobility & Gear': 'Mobility',
+  'Fixed / Subs': 'Fixed',
+  'Trips & One-Offs': 'One-Offs',
+};
+
+export function formatShortCategory(category) {
+  if (!category) return '';
+  return SHORT_CATEGORIES[category] ?? category;
+}
+
+export function formatDateHeading(isoDate) {
+  if (!isoDate) return '';
+  const clean = String(isoDate).slice(0, 10);
+  const today = getLocalDateString();
+  if (clean === today) return 'Today';
+  const yesterday = addDaysLocal(today, -1);
+  if (clean === yesterday) return 'Yesterday';
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(clean);
+  if (!match) return clean;
+  const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  return fullDateFormatter.format(date);
+}
+
+export function getRemainingDaysInMonth(date = new Date()) {
+  const year = date.getFullYear();
+  const month = date.getMonth();
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  return Math.max(1, daysInMonth - date.getDate() + 1);
+}
+
+export function daysUntilLocalDate(isoDate, fromDate = new Date()) {
+  if (!isoDate) return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(isoDate);
+  if (!match) return null;
+  const target = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  const today = new Date(fromDate.getFullYear(), fromDate.getMonth(), fromDate.getDate());
+  return Math.round((target.getTime() - today.getTime()) / 86400000);
+}
+
+export function getDaysUntilMonthlyDay(dueDay, fromDate = new Date()) {
+  const year = fromDate.getFullYear();
+  const month = fromDate.getMonth();
+  const today = new Date(year, month, fromDate.getDate());
+  const daysThisMonth = new Date(year, month + 1, 0).getDate();
+  const clampedThis = Math.min(daysThisMonth, Math.max(1, Number(dueDay) || 1));
+  const thisDate = new Date(year, month, clampedThis);
+  const diffThis = Math.round((thisDate.getTime() - today.getTime()) / 86400000);
+
+  if (diffThis <= 3) return diffThis;
+
+  // Check next month wrap (rarely needed when diffThis > 3, kept safe)
+  const daysNextMonth = new Date(year, month + 2, 0).getDate();
+  const clampedNext = Math.min(daysNextMonth, Math.max(1, Number(dueDay) || 1));
+  const nextDate = new Date(year, month + 1, clampedNext);
+  const diffNext = Math.round((nextDate.getTime() - today.getTime()) / 86400000);
+  return diffNext <= 3 ? diffNext : diffThis;
+}
+
+export function formatDueUrgency(daysUntil, fallbackLabel = '') {
+  if (daysUntil === null || daysUntil === undefined) return fallbackLabel;
+  if (daysUntil < 0) return 'Overdue';
+  if (daysUntil === 0) return 'Due Today';
+  if (daysUntil === 1) return 'Due Tomorrow';
+  if (daysUntil <= 3) return `Due in ${daysUntil}d`;
+  return fallbackLabel;
+}
+
+export function getTimeGreeting(date = new Date()) {
+  const hour = date.getHours();
+  if (hour < 12) return 'GOOD MORNING, HEINZ';
+  if (hour < 18) return 'GOOD AFTERNOON, HEINZ';
+  return 'GOOD EVENING, HEINZ';
+}
