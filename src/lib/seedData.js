@@ -231,7 +231,7 @@ export function createSeedAccounts() {
       tier: 'liability',
       currency: 'PHP',
       fx_rate: 1,
-      balance: 5763,
+      balance: 9237,
       credit_limit: 15000,
       statement_type: 'single',
       due_date: due,
