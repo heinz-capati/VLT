@@ -2,7 +2,12 @@
 // Reads GEMINI_API_KEY strictly on the server — never exposed to the client.
 
 const LOG_MODELS = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-2.5-flash'];
-const ANALYSIS_MODELS = ['gemini-3.8-flash', 'gemini-2.5-flash'];
+const ANALYSIS_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+];
 
 const AFFORDABILITY_RE =
   /\b(afford|can i buy|should i buy|compare|vs\.?|versus|budget|enough|worth it|safe to spend|left over|remaining|buffer|impact|if i spend|if i buy|installment|spaylater|debt|how much|analyze|analysis|recommend|advice|better)\b/i;
@@ -155,6 +160,79 @@ async function callGemini(apiKey, model, payload) {
   return response.json();
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isModelNotFound(err) {
+  return err?.status === 404 || /not found|not supported/i.test(String(err?.message || ''));
+}
+
+function isTransientError(err) {
+  return (
+    err?.status === 503 ||
+    err?.status === 429 ||
+    /UNAVAILABLE|RESOURCE_EXHAUSTED/i.test(String(err?.message || ''))
+  );
+}
+
+function isServiceUnavailable(err) {
+  return err?.status === 503 || /UNAVAILABLE/i.test(String(err?.message || ''));
+}
+
+export async function executeWithFallback(
+  apiKey,
+  candidates,
+  payload,
+  { retryDelayMs = 1000, callFn = callGemini } = {}
+) {
+  const tried = new Set();
+  let lastError = null;
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const model = candidates[i];
+    if (tried.has(model)) continue;
+    tried.add(model);
+
+    try {
+      const data = await callFn(apiKey, model, payload);
+      return { data, usedModel: model, error: null };
+    } catch (err) {
+      lastError = err;
+
+      if (isModelNotFound(err)) {
+        continue;
+      }
+
+      if (!isTransientError(err)) {
+        break;
+      }
+
+      // Immediately fall back from analysis primary (gemini-3.8-flash) without delay
+      const isAnalysisPrimary = i === 0 && model === 'gemini-3.8-flash';
+      if (isAnalysisPrimary) {
+        continue;
+      }
+
+      // On fallback models (or gemini-3.5-flash-lite primary), retry once after 1s on 503
+      if (isServiceUnavailable(err)) {
+        await sleep(retryDelayMs);
+        try {
+          const retryData = await callFn(apiKey, model, payload);
+          return { data: retryData, usedModel: model, error: null };
+        } catch (retryErr) {
+          lastError = retryErr;
+          if (!isTransientError(retryErr) && !isModelNotFound(retryErr)) {
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  return { data: null, usedModel: candidates[0], error: lastError };
+}
+
 function readJsonBody(req) {
   if (req.body && typeof req.body === 'object') return Promise.resolve(req.body);
   if (typeof req.body === 'string' && req.body.trim()) {
@@ -239,23 +317,11 @@ export default async function handler(req, res) {
     },
   };
 
-  let data = null;
-  let usedModel = routing.primary;
-  let lastError = null;
-
-  for (const model of routing.candidates) {
-    try {
-      data = await callGemini(apiKey, model, payload);
-      usedModel = model;
-      lastError = null;
-      break;
-    } catch (err) {
-      lastError = err;
-      const isModelNotFound =
-        err?.status === 404 || /not found|not supported/i.test(String(err?.message || ''));
-      if (!isModelNotFound) break;
-    }
-  }
+  const { data, usedModel, error: lastError } = await executeWithFallback(
+    apiKey,
+    routing.candidates,
+    payload
+  );
 
   if (!data || lastError) {
     sendJson(res, 502, {
