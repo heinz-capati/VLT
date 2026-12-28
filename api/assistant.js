@@ -126,38 +126,71 @@ function sanitizeTransactions(list) {
     .filter(Boolean);
 }
 
-function buildContents(message, history) {
+export function buildContents(message, history) {
   const safeHistory = Array.isArray(history) ? history.slice(-10) : [];
-  const contents = [];
+  const normalized = [];
+
   for (const turn of safeHistory) {
     const role = turn?.role === 'assistant' || turn?.role === 'model' ? 'model' : 'user';
     const text = String(turn?.text || '').trim();
     if (!text) continue;
-    contents.push({ role, parts: [{ text }] });
+    // Gemini requires history to start with a user turn and strictly alternate roles
+    if (normalized.length === 0 && role !== 'user') continue;
+    const prev = normalized[normalized.length - 1];
+    if (prev && prev.role === role) {
+      prev.parts[0].text = `${prev.parts[0].text}\n${text}`;
+    } else {
+      normalized.push({ role, parts: [{ text }] });
+    }
   }
-  contents.push({ role: 'user', parts: [{ text: String(message).trim() }] });
-  return contents;
+
+  // Ensure the final message is a user turn separated from any trailing user turn
+  const currentText = String(message).trim();
+  const last = normalized[normalized.length - 1];
+  if (last && last.role === 'user') {
+    last.parts[0].text = `${last.parts[0].text}\n${currentText}`;
+  } else {
+    normalized.push({ role: 'user', parts: [{ text: currentText }] });
+  }
+
+  return normalized;
 }
 
-async function callGemini(apiKey, model, payload) {
+async function callGemini(apiKey, model, payload, { timeoutMs = 6500 } = {}) {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    const err = new Error(errText || `Gemini API returned HTTP ${response.status}`);
-    err.status = response.status;
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify(payload),
+    });
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      const err = new Error(errText || `Gemini API returned HTTP ${response.status}`);
+      err.status = response.status;
+      throw err;
+    }
+
+    return await response.json();
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      const timeoutErr = new Error(`Gemini request timed out after ${timeoutMs}ms (${model})`);
+      timeoutErr.status = 504;
+      timeoutErr.isTimeout = true;
+      throw timeoutErr;
+    }
     throw err;
+  } finally {
+    clearTimeout(timer);
   }
-
-  return response.json();
 }
 
 function sleep(ms) {
@@ -172,7 +205,10 @@ function isTransientError(err) {
   return (
     err?.status === 503 ||
     err?.status === 429 ||
-    /UNAVAILABLE|RESOURCE_EXHAUSTED/i.test(String(err?.message || ''))
+    err?.status === 504 ||
+    err?.isTimeout === true ||
+    err?.name === 'AbortError' ||
+    /UNAVAILABLE|RESOURCE_EXHAUSTED|timed out/i.test(String(err?.message || ''))
   );
 }
 

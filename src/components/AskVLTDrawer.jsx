@@ -383,11 +383,25 @@ export default function AskVLTDrawer({ open, onClose }) {
   const scrollEndRef = useRef(null);
   const inputRef = useRef(null);
   const recognitionRef = useRef(null);
+  const inFlightControllerRef = useRef(null);
 
   useBodyScrollLock(open);
 
   useEffect(() => {
+    return () => {
+      if (inFlightControllerRef.current) {
+        inFlightControllerRef.current.abort();
+        inFlightControllerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (!open) {
+      if (inFlightControllerRef.current) {
+        inFlightControllerRef.current.abort();
+        inFlightControllerRef.current = null;
+      }
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
@@ -396,6 +410,7 @@ export default function AskVLTDrawer({ open, onClose }) {
         }
         recognitionRef.current = null;
       }
+      setSending(false);
       setListening(false);
       setVoiceNote('');
       return undefined;
@@ -487,8 +502,18 @@ export default function AskVLTDrawer({ open, onClose }) {
     const text = String(rawText ?? input).trim();
     if (!text || sending) return;
 
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore stop errors
+      }
+      recognitionRef.current = null;
+      setListening(false);
+    }
+
     const historyPayload = messages
-      .filter((m) => m.role === 'user' || m.role === 'assistant')
+      .filter((m) => (m.role === 'user' || m.role === 'assistant') && !m.isError)
       .slice(-10)
       .map((m) => ({ role: m.role, text: m.text }));
 
@@ -502,10 +527,19 @@ export default function AskVLTDrawer({ open, onClose }) {
     setVoiceNote('');
     setSending(true);
 
+    const controller = new AbortController();
+    inFlightControllerRef.current = controller;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 15000);
+
     try {
       const response = await fetch('/api/assistant', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           message: text,
           history: historyPayload,
@@ -513,23 +547,41 @@ export default function AskVLTDrawer({ open, onClose }) {
         }),
       });
 
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
+      const rawBody = await response.text();
+      let data = null;
+      if (rawBody.trim()) {
+        try {
+          data = JSON.parse(rawBody);
+        } catch {
+          data = null;
+        }
+      }
+
+      if (!response.ok || data?.error) {
+        console.error('[Ask V Error]', {
+          status: response.status,
+          body: rawBody,
+        });
+        const errMsg =
+          data?.error ||
+          rawBody.trim().slice(0, 240) ||
+          `Request failed (HTTP ${response.status}).`;
         setMessages((curr) => [
           ...curr,
           {
             id: `err-${Date.now()}`,
             role: 'assistant',
             isError: true,
-            text: data?.error || `Request failed (HTTP ${response.status}).`,
+            text: errMsg,
             transactions: [],
           },
         ]);
         return;
       }
 
-      const drafts = Array.isArray(data.transactions)
-        ? data.transactions.map((t) => normalizeDraftTransaction(t, accounts))
+      const payload = data ?? {};
+      const drafts = Array.isArray(payload.transactions)
+        ? payload.transactions.map((t) => normalizeDraftTransaction(t, accounts))
         : [];
 
       setMessages((curr) => [
@@ -537,24 +589,38 @@ export default function AskVLTDrawer({ open, onClose }) {
         {
           id: `a-${Date.now()}`,
           role: 'assistant',
-          intent: data.intent || 'analysis',
-          text: data.reply || 'Done.',
-          model: data.model || '',
+          intent: payload.intent || 'analysis',
+          text: payload.reply || 'Done.',
+          model: payload.model || '',
           transactions: drafts,
         },
       ]);
-    } catch {
+    } catch (err) {
+      const isAbort = err?.name === 'AbortError';
+      console.error('[Ask V Error]', {
+        status: timedOut ? 'TIMEOUT' : isAbort ? 'ABORTED' : 'NETWORK',
+        error: err,
+      });
+      if (isAbort && !timedOut) {
+        return;
+      }
       setMessages((curr) => [
         ...curr,
         {
           id: `err-${Date.now()}`,
           role: 'assistant',
           isError: true,
-          text: 'Could not reach /api/assistant. Check your connection or server config.',
+          text: timedOut
+            ? 'Request timed out after 15s. Please try again.'
+            : err?.message || 'Could not reach /api/assistant. Check your connection or server config.',
           transactions: [],
         },
       ]);
     } finally {
+      window.clearTimeout(timeoutId);
+      if (inFlightControllerRef.current === controller) {
+        inFlightControllerRef.current = null;
+      }
       setSending(false);
     }
   }
@@ -836,7 +902,7 @@ export default function AskVLTDrawer({ open, onClose }) {
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            sendMessage();
+            sendMessage(input);
           }}
           className="shrink-0 border-t border-white/[0.08] bg-[#0E0F12] px-4 pt-3 pb-[max(16px,env(safe-area-inset-bottom))]"
         >
