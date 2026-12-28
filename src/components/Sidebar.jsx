@@ -8,7 +8,7 @@ const NAV_ITEMS = [
   { id: 'settings', label: 'Settings', Icon: Settings },
 ];
 
-export default function Sidebar({ tab, onNavigate, onAdd }) {
+export default function Sidebar({ tab, onNavigate, onAdd, menuOpen = false }) {
   return (
     <aside
       aria-label="Sidebar"
@@ -23,9 +23,14 @@ export default function Sidebar({ tab, onNavigate, onAdd }) {
           type="button"
           onClick={onAdd}
           aria-label="New Entry"
+          aria-expanded={menuOpen}
+          aria-haspopup="menu"
           className="mb-3 flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-obs-accent px-3 text-sm font-bold text-obs-accent-fg outline-none transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-obs-accent focus-visible:ring-offset-2 focus-visible:ring-offset-obs-bg lg:justify-start"
         >
-          <Plus className="h-4 w-4 shrink-0" strokeWidth={2.5} />
+          <Plus
+            className={`h-4 w-4 shrink-0 transition-transform duration-200 ${menuOpen ? 'rotate-45' : ''}`}
+            strokeWidth={2.5}
+          />
           <span className="hidden truncate lg:inline">New Entry</span>
         </button>
 

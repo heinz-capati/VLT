@@ -3,23 +3,40 @@ import { Check, ChevronDown, Plus } from 'lucide-react';
 import RecurringRuleModal from './RecurringRuleModal';
 import BrandLogo from './BrandLogo';
 import { useFinance } from '../context/FinanceContext';
-import { formatPHP, formatTickerPHP, getCurrentYearMonth } from '../lib/format';
+import { formatTickerPHP, getNextDueInfo } from '../lib/format';
 
 export default function RecurringSection() {
   const { recurringRules, confirmRecurringPaid } = useFinance();
-  const currentMonth = getCurrentYearMonth();
 
-  const { pendingCount, pendingTotal } = useMemo(() => {
-    let count = 0;
-    let total = 0;
-    for (const r of recurringRules) {
-      if (r.last_paid_month !== currentMonth) {
-        count += 1;
-        total += Number(r.amount || 0);
+  const { enrichedRules, dueSoonCount, dueSoonTotal, pendingCount, pendingTotal } = useMemo(() => {
+    const items = recurringRules
+      .map((rule) => ({ rule, due: getNextDueInfo(rule) }))
+      .sort((a, b) => a.due.nextDate.getTime() - b.due.nextDate.getTime());
+
+    let soonCount = 0;
+    let soonTotal = 0;
+    let pendCount = 0;
+    let pendTotal = 0;
+
+    for (const { rule, due } of items) {
+      if (due.isPaidThisMonth) continue;
+      const amt = Number(rule.amount || 0);
+      pendCount += 1;
+      pendTotal += amt;
+      if (due.status === 'overdue' || due.status === 'due_today' || due.status === 'due_soon') {
+        soonCount += 1;
+        soonTotal += amt;
       }
     }
-    return { pendingCount: count, pendingTotal: total };
-  }, [recurringRules, currentMonth]);
+
+    return {
+      enrichedRules: items,
+      dueSoonCount: soonCount,
+      dueSoonTotal: soonTotal,
+      pendingCount: pendCount,
+      pendingTotal: pendTotal,
+    };
+  }, [recurringRules]);
 
   const [expanded, setExpanded] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
@@ -56,9 +73,13 @@ export default function RecurringSection() {
             <span className="text-sm font-semibold tracking-tight text-porc-ink">
               Recurring
             </span>
-            {pendingCount > 0 ? (
+            {dueSoonCount > 0 ? (
               <span className="num whitespace-nowrap rounded-full border border-[#38BDF8]/25 bg-[#38BDF8]/10 px-2 py-0.5 text-[11px] font-semibold text-[#0284C7]">
-                {pendingCount} Pending · {formatTickerPHP(pendingTotal)}
+                {dueSoonCount} Due Soon · {formatTickerPHP(dueSoonTotal)}
+              </span>
+            ) : pendingCount > 0 ? (
+              <span className="num whitespace-nowrap rounded-full border border-porc-line bg-porc-inset px-2 py-0.5 text-[11px] font-semibold text-porc-muted">
+                {pendingCount} Upcoming · {formatTickerPHP(pendingTotal)}
               </span>
             ) : (
               <span className="rounded-full bg-gain/12 px-2 py-0.5 text-[11px] font-semibold text-gain">
@@ -86,13 +107,19 @@ export default function RecurringSection() {
 
         {expanded && (
           <ul className="divide-y divide-porc-line border-t border-porc-line">
-            {recurringRules.length === 0 ? (
+            {enrichedRules.length === 0 ? (
               <li className="px-4 py-4 text-center text-xs text-porc-muted">
                 No recurring bills yet.
               </li>
             ) : (
-              recurringRules.map((rule) => {
-                const isPaid = rule.last_paid_month === currentMonth;
+              enrichedRules.map(({ rule, due }) => {
+                const dateTone = due.isPaidThisMonth
+                  ? 'text-porc-muted'
+                  : due.status === 'overdue'
+                    ? 'text-loss'
+                    : due.daysUntil <= 3
+                      ? 'text-amber-600'
+                      : 'text-porc-muted';
 
                 return (
                   <li
@@ -113,16 +140,16 @@ export default function RecurringSection() {
                         <span className="block truncate text-sm font-semibold text-porc-ink">
                           {rule.name}
                         </span>
-                        <span className="num block whitespace-nowrap text-[11px] font-medium text-porc-muted">
+                        <span className="num block truncate text-[11px] font-medium text-porc-muted">
                           <span className="font-semibold text-porc-ink">
-                            {formatPHP(rule.amount)}
+                            {formatTickerPHP(rule.amount)}
                           </span>{' '}
-                          · Day {rule.due_day}
+                          <span className={dateTone}>· {due.subtitleDate}</span>
                         </span>
                       </span>
                     </button>
 
-                    {isPaid ? (
+                    {due.isPaidThisMonth ? (
                       <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-gain/12 px-3 py-1.5 text-[12px] font-semibold text-gain">
                         <Check className="h-3.5 w-3.5" strokeWidth={2.25} />
                         <span>Paid</span>

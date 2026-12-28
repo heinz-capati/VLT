@@ -31,7 +31,7 @@ function NavButton({ item, isActive, onNavigate }) {
   );
 }
 
-export default function BottomNav({ tab, onNavigate, onAdd }) {
+export default function BottomNav({ tab, onNavigate, onAdd, menuOpen = false }) {
   return (
     <nav
       aria-label="Primary"
@@ -51,10 +51,15 @@ export default function BottomNav({ tab, onNavigate, onAdd }) {
           <button
             type="button"
             onClick={onAdd}
-            aria-label="Add entry"
+            aria-label="Open actions"
+            aria-expanded={menuOpen}
+            aria-haspopup="menu"
             className="-mt-7 flex h-14 w-14 items-center justify-center rounded-full border-2 border-obs-accent/70 bg-fab-bg text-white ring-4 ring-porc-bg outline-none transition-transform active:scale-95 focus-visible:ring-obs-accent"
           >
-            <Plus className="h-6 w-6" strokeWidth={2.5} />
+            <Plus
+              className={`h-6 w-6 transition-transform duration-200 ${menuOpen ? 'rotate-45' : ''}`}
+              strokeWidth={2.5}
+            />
           </button>
         </div>
 

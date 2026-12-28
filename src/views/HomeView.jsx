@@ -85,12 +85,18 @@ export default function HomeView({
     setActiveTierFilter((curr) => (curr === tierId ? null : tierId));
   }
 
+  const netLiquidityValue =
+    metrics.netLiquidity < 0
+      ? `-${formatTickerPHP(Math.abs(metrics.netLiquidity))}`
+      : formatTickerPHP(metrics.netLiquidity);
+
   const tickers = [
     {
       id: 'spendable',
-      label: 'Liquidity',
-      value: formatTickerPHP(metrics.liquidity),
-      isLoss: false,
+      label: 'Net Liquidity',
+      value: netLiquidityValue,
+      sublabel: `${formatTickerPHP(metrics.grossLiquidity)} gross`,
+      isLoss: metrics.netLiquidity < 0,
     },
     {
       id: 'liability',
@@ -99,12 +105,14 @@ export default function HomeView({
         metrics.liabilities > 0
           ? `-${formatTickerPHP(metrics.liabilities)}`
           : formatTickerPHP(0),
+      sublabel: null,
       isLoss: metrics.liabilities > 0,
     },
     {
       id: 'reserve',
       label: 'Reserve',
       value: formatTickerPHP(metrics.reserve),
+      sublabel: null,
       isLoss: false,
     },
   ];
@@ -181,7 +189,7 @@ export default function HomeView({
         })}
       </div>
 
-      <div className="mt-5 grid grid-cols-3 divide-x divide-obs-line border-t border-obs-line pt-4">
+      <div className="mt-5 grid grid-cols-3 items-start divide-x divide-obs-line border-t border-obs-line pt-4">
         {tickers.map((ticker, idx) => {
           const active = activeTierFilter === ticker.id;
           return (
@@ -207,6 +215,11 @@ export default function HomeView({
                 >
                   {ticker.value}
                 </span>
+                {ticker.sublabel && (
+                  <span className="num mt-0.5 block truncate font-mono text-[11px] font-medium text-zinc-500">
+                    {ticker.sublabel}
+                  </span>
+                )}
               </span>
             </button>
           );

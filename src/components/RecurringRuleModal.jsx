@@ -1,12 +1,21 @@
 import { useEffect, useState } from 'react';
-import { Trash2, X } from 'lucide-react';
+import { CheckCircle2, Trash2, X } from 'lucide-react';
 import AccountChipPicker from './AccountChipPicker';
 import BrandLogo from './BrandLogo';
 import { useFinance } from '../context/FinanceContext';
 import { useBodyScrollLock } from '../lib/useBodyScrollLock';
+import { getNextDueInfo } from '../lib/format';
 import { OUT_CATEGORIES } from '../lib/seedData';
 
-function RecurringForm({ rule, accounts, onAdd, onUpdate, onDelete, onClose }) {
+function RecurringForm({
+  rule,
+  accounts,
+  onAdd,
+  onUpdate,
+  onMarkAlreadyPaid,
+  onDelete,
+  onClose,
+}) {
   const isEdit = Boolean(rule);
   const [name, setName] = useState(rule?.name ?? '');
   const [amount, setAmount] = useState(rule ? String(rule.amount) : '');
@@ -41,10 +50,11 @@ function RecurringForm({ rule, accounts, onAdd, onUpdate, onDelete, onClose }) {
   }
 
   const assignedAccount = accounts.find((a) => a.id === rule?.account_id) ?? null;
+  const dueInfo = isEdit ? getNextDueInfo(rule) : null;
 
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
-      {isEdit && (
+      {isEdit && dueInfo && (
         <div className="divide-y divide-obs-line rounded-xl border border-obs-line bg-obs-bg text-xs">
           <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
             <span className="text-obs-muted">Assigned Account</span>
@@ -66,8 +76,8 @@ function RecurringForm({ rule, accounts, onAdd, onUpdate, onDelete, onClose }) {
             <span className="font-semibold text-obs-ink">{rule.category}</span>
           </div>
           <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
-            <span className="text-obs-muted">Due Day</span>
-            <span className="num font-semibold text-obs-ink">Day {rule.due_day}</span>
+            <span className="text-obs-muted">Next Due</span>
+            <span className="num font-semibold text-obs-ink">{dueInfo.subtitleDate}</span>
           </div>
         </div>
       )}
@@ -162,6 +172,26 @@ function RecurringForm({ rule, accounts, onAdd, onUpdate, onDelete, onClose }) {
         {isEdit ? 'Save Rule' : 'Add Recurring Rule'}
       </button>
 
+      {isEdit && dueInfo && (
+        dueInfo.isPaidThisMonth ? (
+          <p className="text-center text-[11px] font-medium text-obs-muted">
+            Already marked paid for this month · advances next cycle
+          </p>
+        ) : (
+          <button
+            type="button"
+            onClick={async () => {
+              await onMarkAlreadyPaid?.(rule);
+              onClose();
+            }}
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-obs-line-strong bg-obs-bg py-2.5 text-xs font-semibold text-obs-ink outline-none transition-colors hover:border-white/30 focus-visible:ring-2 focus-visible:ring-obs-accent"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5 text-obs-muted" strokeWidth={1.85} />
+            <span>Mark Already Paid (No Deduction)</span>
+          </button>
+        )
+      )}
+
       {isEdit && (
         <div className="border-t border-obs-line pt-3">
           {!confirmDelete ? (
@@ -198,7 +228,13 @@ function RecurringForm({ rule, accounts, onAdd, onUpdate, onDelete, onClose }) {
 }
 
 export default function RecurringRuleModal({ open, rule, onClose }) {
-  const { accounts, addRecurringRule, updateRecurringRule, deleteRecurringRule } = useFinance();
+  const {
+    accounts,
+    addRecurringRule,
+    updateRecurringRule,
+    markRecurringAlreadyPaid,
+    deleteRecurringRule,
+  } = useFinance();
 
   useBodyScrollLock(open);
 
@@ -260,6 +296,7 @@ export default function RecurringRuleModal({ open, rule, onClose }) {
             accounts={accounts}
             onAdd={addRecurringRule}
             onUpdate={updateRecurringRule}
+            onMarkAlreadyPaid={markRecurringAlreadyPaid}
             onDelete={deleteRecurringRule}
             onClose={onClose}
           />

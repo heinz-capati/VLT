@@ -180,3 +180,50 @@ export function getTimeGreeting(date = new Date()) {
   if (hour < 18) return 'GOOD AFTERNOON, HEINZ';
   return 'GOOD EVENING, HEINZ';
 }
+
+function buildClampedDate(year, month, dueDay) {
+  const normalized = new Date(year, month, 1);
+  const daysInMonth = new Date(normalized.getFullYear(), normalized.getMonth() + 1, 0).getDate();
+  const clampedDay = Math.min(daysInMonth, Math.max(1, Number(dueDay) || 1));
+  return new Date(normalized.getFullYear(), normalized.getMonth(), clampedDay);
+}
+
+export function getNextDueInfo(rule, today = new Date()) {
+  const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  const currentYM = getCurrentYearMonth(todayStart);
+  const dueDay = Math.min(31, Math.max(1, Number(rule?.due_day) || 1));
+  const isPaidThisMonth = Boolean(rule?.last_paid_month && rule.last_paid_month >= currentYM);
+
+  const nextDate = isPaidThisMonth
+    ? buildClampedDate(todayStart.getFullYear(), todayStart.getMonth() + 1, dueDay)
+    : buildClampedDate(todayStart.getFullYear(), todayStart.getMonth(), dueDay);
+
+  const daysUntil = Math.round((nextDate.getTime() - todayStart.getTime()) / 86400000);
+
+  let status = 'upcoming';
+  if (daysUntil < 0) status = 'overdue';
+  else if (daysUntil === 0) status = 'due_today';
+  else if (daysUntil <= 5) status = 'due_soon';
+
+  const dateLabel = shortDateFormatter.format(nextDate);
+  let relativeLabel = `in ${daysUntil} days`;
+  if (daysUntil < 0) {
+    const abs = Math.abs(daysUntil);
+    relativeLabel = abs === 1 ? '1 day overdue' : `${abs} days overdue`;
+  } else if (daysUntil === 0) {
+    relativeLabel = 'today';
+  } else if (daysUntil === 1) {
+    relativeLabel = 'tomorrow';
+  }
+
+  return {
+    nextDate,
+    isoDate: getLocalDateString(nextDate),
+    daysUntil,
+    status,
+    isPaidThisMonth,
+    dateLabel,
+    relativeLabel,
+    subtitleDate: `${dateLabel} · ${relativeLabel}`,
+  };
+}

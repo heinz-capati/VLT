@@ -39,7 +39,11 @@ export function createSeedBudgets(month = getCurrentYearMonth()) {
   }));
 }
 
-export function createSeedRecurringRules() {
+export function createSeedRecurringRules(today = new Date()) {
+  const currentDay = today.getDate();
+  const currentYM = getCurrentYearMonth(today);
+  const initialPaid = (dueDay) => (dueDay < currentDay ? currentYM : null);
+
   return [
     {
       id: 'seed-rec-youtube',
@@ -48,7 +52,7 @@ export function createSeedRecurringRules() {
       account_id: 'seed-gcash',
       category: 'Fixed / Subs',
       due_day: 1,
-      last_paid_month: null,
+      last_paid_month: initialPaid(1),
       active: true,
     },
     {
@@ -58,7 +62,7 @@ export function createSeedRecurringRules() {
       account_id: 'seed-gcash',
       category: 'Fixed / Subs',
       due_day: 6,
-      last_paid_month: null,
+      last_paid_month: initialPaid(6),
       active: true,
     },
     {
@@ -68,7 +72,7 @@ export function createSeedRecurringRules() {
       account_id: 'seed-gcash',
       category: 'Fixed / Subs',
       due_day: 11,
-      last_paid_month: null,
+      last_paid_month: initialPaid(11),
       active: true,
     },
     {
@@ -78,7 +82,7 @@ export function createSeedRecurringRules() {
       account_id: 'seed-gcash',
       category: 'Fixed / Subs',
       due_day: 30,
-      last_paid_month: null,
+      last_paid_month: initialPaid(30),
       active: true,
     },
   ];
@@ -105,6 +109,8 @@ export function computeMetrics(accounts) {
 
   return {
     liquidity,
+    grossLiquidity: liquidity,
+    netLiquidity: liquidity - liabilities,
     reserve,
     atWork,
     liabilities,

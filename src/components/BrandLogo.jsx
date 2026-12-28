@@ -5,6 +5,7 @@ const BRAND_MAP = [
   { keys: ['gemini'], kind: 'img', src: '/logos/gemini.png' },
   { keys: ['youtube', 'yt premium'], kind: 'img', src: '/logos/youtube.png' },
   { keys: ['canva'], kind: 'img', src: '/logos/canva.png' },
+  { keys: ['icloud', 'apple'], kind: 'img', src: '/logos/icloud.png' },
   { keys: ['bpi'], kind: 'img', src: '/logos/bpi.png' },
   { keys: ['gotyme', 'gosave'], kind: 'img', src: '/logos/gotyme.png' },
   { keys: ['gcash'], kind: 'img', src: '/logos/gcash.png' },

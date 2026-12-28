@@ -5,8 +5,8 @@ import {
   addDaysLocal,
   daysUntilLocalDate,
   getCurrentYearMonth,
-  getDaysUntilMonthlyDay,
   getLocalDateString,
+  getNextDueInfo,
   getRemainingDaysInMonth,
 } from '../lib/format';
 import {
@@ -600,7 +600,7 @@ function seedRemoteStarterData(userId, currentMonth) {
       account_id: seedIdToUuid.get(r.account_id) ?? null,
       category: r.category,
       due_day: r.due_day,
-      last_paid_month: null,
+      last_paid_month: r.last_paid_month ?? null,
       is_active: true,
     }));
 
@@ -791,15 +791,15 @@ export function FinanceProvider({ children }) {
 
     for (const rule of recurringRules) {
       if (!rule.active || rule.last_paid_month === currentMonth) continue;
-      const daysUntil = getDaysUntilMonthlyDay(rule.due_day);
-      if (daysUntil <= 3) {
+      const info = getNextDueInfo(rule);
+      if (info.daysUntil <= 3) {
         items.push({
           id: `due-rec-${rule.id}`,
           kind: 'recurring',
           title: rule.name,
           amount: rule.amount,
-          daysUntil,
-          dateLabel: `Day ${rule.due_day}`,
+          daysUntil: info.daysUntil,
+          dateLabel: info.dateLabel,
           rule,
         });
       }
@@ -1528,6 +1528,14 @@ export function FinanceProvider({ children }) {
     [accounts, addTransaction, updateRecurringRule, currentMonth]
   );
 
+  const markRecurringAlreadyPaid = useCallback(
+    async (rule) => {
+      if (!rule?.id) return;
+      await updateRecurringRule(rule.id, { last_paid_month: currentMonth });
+    },
+    [updateRecurringRule, currentMonth]
+  );
+
   const updateBudgetCap = useCallback(
     async (category, monthlyCap) => {
       setError(null);
@@ -1750,6 +1758,7 @@ export function FinanceProvider({ children }) {
       updateRecurringRule,
       deleteRecurringRule,
       confirmRecurringPaid,
+      markRecurringAlreadyPaid,
       updateBudgetCap,
       addTransactionsBatch,
       importBackupData,
@@ -1783,6 +1792,7 @@ export function FinanceProvider({ children }) {
       updateRecurringRule,
       deleteRecurringRule,
       confirmRecurringPaid,
+      markRecurringAlreadyPaid,
       updateBudgetCap,
       addTransactionsBatch,
       importBackupData,

@@ -110,7 +110,7 @@ export default function SettingsView() {
   const isCloudSynced = Boolean(user && isSupabaseConfigured);
 
   const top = (
-    <div className="flex items-center gap-3.5">
+    <div className="flex items-center gap-3.5 pt-16 md:pt-4">
       <div className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-obs-surface font-mono text-xs font-semibold tracking-tight text-obs-ink ring-1 ring-[#38BDF8]/40">
         HC
       </div>
