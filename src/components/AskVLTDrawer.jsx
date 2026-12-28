@@ -14,13 +14,32 @@ import { useFinance } from '../context/FinanceContext';
 import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import { IN_SOURCES, OUT_CATEGORIES } from '../lib/seedData';
 import {
+  addDaysLocal,
   formatShortCategory,
   formatTickerPHP,
-  getCurrentYearMonth,
   getLocalDateString,
   getNextDueInfo,
   getPhpValue,
 } from '../lib/format';
+
+const VERDICT_STYLES = {
+  Comfortable: {
+    pill: 'border-emerald-500/30 bg-emerald-500/12 text-emerald-400',
+    dot: 'bg-emerald-400',
+  },
+  'Tight — Doable': {
+    pill: 'border-amber-500/30 bg-amber-500/12 text-amber-300',
+    dot: 'bg-amber-400',
+  },
+  'Risky — Dips Into Reserves': {
+    pill: 'border-orange-500/30 bg-orange-500/12 text-orange-300',
+    dot: 'bg-orange-400',
+  },
+  'Not Affordable': {
+    pill: 'border-rose-500/30 bg-rose-500/12 text-rose-400',
+    dot: 'bg-rose-400',
+  },
+};
 
 const QUICK_PROMPTS = [
   'Can I afford a ₱4,500 purchase?',
@@ -373,7 +392,7 @@ function TransactionConfirmCard({ draft, accounts, onChange, onConfirm, onDismis
 }
 
 export default function AskVLTDrawer({ open, onClose }) {
-  const { accounts, metrics, recurringRules, addTransaction } = useFinance();
+  const { accounts, transactions, metrics, recurringRules, addTransaction } = useFinance();
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -435,7 +454,6 @@ export default function AskVLTDrawer({ open, onClose }) {
   }, [open, messages, sending]);
 
   const snapshot = useMemo(() => {
-    const currentMonth = getCurrentYearMonth();
     const spendableAccounts = accounts
       .filter((a) => a.tier === 'spendable')
       .map((a) => ({
@@ -467,8 +485,8 @@ export default function AskVLTDrawer({ open, onClose }) {
         policy: 'DO NOT TOUCH unless emergency',
       }));
 
-    const unpaidRecurring = recurringRules
-      .filter((r) => r.active && r.last_paid_month !== currentMonth)
+    const recurringBills = recurringRules
+      .filter((r) => r.active)
       .map((r) => {
         const due = getNextDueInfo(r);
         return {
@@ -477,9 +495,29 @@ export default function AskVLTDrawer({ open, onClose }) {
           dueDate: due.dateLabel,
           daysUntil: due.daysUntil,
           status: due.status,
+          isPaidThisMonth: due.isPaidThisMonth,
         };
       })
       .sort((a, b) => a.daysUntil - b.daysUntil);
+
+    const unpaidRecurring = recurringBills.filter((b) => !b.isPaidThisMonth);
+
+    const cutoff30 = addDaysLocal(getLocalDateString(), -30);
+    const recentTransactions30d = transactions
+      .filter((tx) => {
+        if (!tx?.tx_date || tx.tx_date < cutoff30) return false;
+        if (tx.type === 'out') return true;
+        if (tx.type === 'move' && tx.fee > 0) return true;
+        return false;
+      })
+      .map((tx) => ({
+        tx_date: tx.tx_date,
+        type: tx.type,
+        phpAmount:
+          tx.type === 'move'
+            ? Number(tx.fee || 0) * Number(tx.fx_rate || 1)
+            : Number(tx.php_amount || tx.amount || 0),
+      }));
 
     return {
       today: getLocalDateString(),
@@ -492,9 +530,11 @@ export default function AskVLTDrawer({ open, onClose }) {
       spendableAccounts,
       liabilities,
       reserveAccounts,
+      recurringBills,
       unpaidRecurring,
+      recentTransactions30d,
     };
-  }, [accounts, metrics, recurringRules]);
+  }, [accounts, transactions, metrics, recurringRules]);
 
   if (!open) return null;
 
@@ -590,6 +630,14 @@ export default function AskVLTDrawer({ open, onClose }) {
           id: `a-${Date.now()}`,
           role: 'assistant',
           intent: payload.intent || 'analysis',
+          verdict: payload.verdict || null,
+          remainingBuffer:
+            payload.remainingBuffer !== null &&
+            payload.remainingBuffer !== undefined &&
+            Number.isFinite(Number(payload.remainingBuffer))
+              ? Number(payload.remainingBuffer)
+              : null,
+          suggestedAccount: payload.suggestedAccount || null,
           text: payload.reply || 'Done.',
           model: payload.model || '',
           transactions: drafts,
@@ -842,18 +890,64 @@ export default function AskVLTDrawer({ open, onClose }) {
             }
 
             const pendingDrafts = (msg.transactions ?? []).filter((d) => d.status === 'pending');
+            const verdictStyle = msg.verdict && !msg.isError ? VERDICT_STYLES[msg.verdict] : null;
+            const hasMeta =
+              !msg.isError &&
+              (msg.remainingBuffer !== null && msg.remainingBuffer !== undefined ||
+                Boolean(msg.suggestedAccount));
 
             return (
               <div key={msg.id} className="flex justify-start">
                 <div className="w-full max-w-[94%] space-y-2.5">
                   <div
-                    className={`rounded-2xl rounded-bl-sm border px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-line ${
+                    className={`rounded-2xl rounded-bl-sm border px-3.5 py-2.5 text-sm leading-relaxed ${
                       msg.isError
                         ? 'border-rose-500/35 bg-rose-500/10 text-obs-loss'
                         : 'border-white/[0.08] bg-[#111113] text-zinc-100'
                     }`}
                   >
-                    {msg.text}
+                    {verdictStyle && (
+                      <div className="mb-2 space-y-1.5 border-b border-white/[0.07] pb-2">
+                        <span
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold tracking-tight ${verdictStyle.pill}`}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${verdictStyle.dot}`}
+                          />
+                          <span>{msg.verdict}</span>
+                        </span>
+
+                        {hasMeta && (
+                          <p className="num flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] font-medium text-zinc-400">
+                            {msg.remainingBuffer !== null && msg.remainingBuffer !== undefined && (
+                              <span>
+                                Remaining:{' '}
+                                <span
+                                  className={
+                                    msg.remainingBuffer < 0 ? 'text-obs-loss' : 'text-zinc-200'
+                                  }
+                                >
+                                  {msg.remainingBuffer < 0
+                                    ? `-${formatTickerPHP(Math.abs(msg.remainingBuffer))}`
+                                    : formatTickerPHP(msg.remainingBuffer)}
+                                </span>
+                              </span>
+                            )}
+                            {msg.remainingBuffer !== null &&
+                              msg.remainingBuffer !== undefined &&
+                              msg.suggestedAccount && <span aria-hidden="true">·</span>}
+                            {msg.suggestedAccount && (
+                              <span>
+                                Pay via: <span className="text-zinc-200">{msg.suggestedAccount}</span>
+                              </span>
+                            )}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    <p className="whitespace-pre-line">{msg.text}</p>
                   </div>
 
                   {Array.isArray(msg.transactions) && msg.transactions.length > 0 && (
@@ -918,6 +1012,7 @@ export default function AskVLTDrawer({ open, onClose }) {
               name="ask-vlt-input"
               type="text"
               autoComplete="off"
+              maxLength={500}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               placeholder="Ask V or log an entry…"

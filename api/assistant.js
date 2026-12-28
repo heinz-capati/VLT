@@ -9,11 +9,24 @@ const ANALYSIS_MODELS = [
   'gemini-2.5-flash-lite',
 ];
 
+const VALID_VERDICTS = [
+  'Comfortable',
+  'Tight — Doable',
+  'Risky — Dips Into Reserves',
+  'Not Affordable',
+];
+
+const MAX_MESSAGE_LENGTH = 500;
+
 const AFFORDABILITY_RE =
-  /\b(afford|can i buy|should i buy|compare|vs\.?|versus|budget|enough|worth it|safe to spend|left over|remaining|buffer|impact|if i spend|if i buy|installment|spaylater|debt|how much|analyze|analysis|recommend|advice|better)\b/i;
+  /\b(afford|can i buy|should i buy|compare|vs\.?|versus|budget|enough|worth it|safe to spend|left over|remaining|buffer|impact|if i spend|if i buy|installment|spaylater|debt|how much|analyze|analysis|recommend|advice|better|what if|can i)\b/i;
 
 const LOG_HINT_RE =
-  /\b(spent|paid|bought|purchased|logged|log|added|received|got|earned|salary|allowance|transferred|moved|sent|top[- ]?up|withdrew|deposit|coffee|lunch|dinner|breakfast|grab|food|grocery|groceries|fare|gas|bill|subscription|sub)\b/i;
+  /\b(spent|paid|bought|purchased|logged|log|added|received|got|earned|salary|allowance|transferred|moved|sent|top[- ]?up|withdrew|deposit|coffee|lunch|dinner|breakfast|snack|milk ?tea|grab|food|grocery|groceries|fare|commute|gas|fuel|parking|bill|subscription|sub|gcash|maya|bpi|gotyme|wallet|cash)\b/i;
+
+function round2(n) {
+  return Math.round((Number(n) || 0) * 100) / 100;
+}
 
 export function selectAssistantModel(message, history = []) {
   const text = String(message || '').trim();
@@ -21,7 +34,11 @@ export function selectAssistantModel(message, history = []) {
   const isComparisonOrAffordability = AFFORDABILITY_RE.test(text);
   const isMultiTurn = Array.isArray(history) && history.length >= 2;
   const hasAmount = /\d/.test(text);
-  const looksLikeLog = hasAmount && !hasQuestion && !isComparisonOrAffordability && LOG_HINT_RE.test(text);
+  const looksLikeLog =
+    hasAmount &&
+    !hasQuestion &&
+    !isComparisonOrAffordability &&
+    (LOG_HINT_RE.test(text) || text.split(/\s+/).length <= 5);
 
   if (isComparisonOrAffordability || hasQuestion || isMultiTurn || !looksLikeLog) {
     return {
@@ -32,9 +49,135 @@ export function selectAssistantModel(message, history = []) {
   }
 
   return {
-    route: 'log_transaction',
+    route: 'log',
     primary: LOG_MODELS[0],
     candidates: LOG_MODELS,
+  };
+}
+
+export function computeQuantContext(snapshot = {}) {
+  const rawSpendable = Array.isArray(snapshot?.spendableAccounts)
+    ? snapshot.spendableAccounts
+    : [];
+
+  const liquidAccounts = rawSpendable
+    .map((a) => ({
+      name: String(a?.name || '').trim(),
+      balancePhp: round2(a?.balancePhp ?? a?.balance ?? 0),
+    }))
+    .filter((a) => a.name)
+    .sort((a, b) => b.balancePhp - a.balancePhp);
+
+  const computedGross = liquidAccounts.reduce((sum, a) => sum + a.balancePhp, 0);
+  const grossLiquidity = round2(
+    snapshot?.grossLiquidity !== undefined ? snapshot.grossLiquidity : computedGross
+  );
+
+  const liabilities = Array.isArray(snapshot?.liabilities)
+    ? snapshot.liabilities.map((l) => {
+        const owedPhp = round2(l?.owedPhp ?? l?.balancePhp ?? l?.balance ?? 0);
+        const creditLimitPhp =
+          l?.creditLimitPhp !== null && l?.creditLimitPhp !== undefined
+            ? round2(l.creditLimitPhp)
+            : null;
+        return {
+          name: String(l?.name || '').trim(),
+          owedPhp,
+          creditLimitPhp,
+          remainingLimitPhp:
+            creditLimitPhp !== null ? Math.max(0, round2(creditLimitPhp - owedPhp)) : null,
+          dueDate: l?.dueDate || null,
+        };
+      })
+    : [];
+
+  const computedDebt = liabilities.reduce((sum, l) => sum + l.owedPhp, 0);
+  const totalDebt = round2(
+    snapshot?.totalLiabilities !== undefined
+      ? snapshot.totalLiabilities
+      : snapshot?.totalDebt !== undefined
+        ? snapshot.totalDebt
+        : computedDebt
+  );
+
+  const netLiquidity = round2(grossLiquidity - totalDebt);
+
+  const reserveAccounts = Array.isArray(snapshot?.reserveAccounts)
+    ? snapshot.reserveAccounts.map((r) => ({
+        name: String(r?.name || '').trim(),
+        balancePhp: round2(r?.balancePhp ?? r?.balance ?? 0),
+        policy: 'DO NOT TOUCH unless emergency',
+      }))
+    : [];
+
+  const reserveTotal = round2(
+    snapshot?.reserveTotal !== undefined
+      ? snapshot.reserveTotal
+      : reserveAccounts.reduce((sum, r) => sum + r.balancePhp, 0)
+  );
+
+  // Pull upcoming recurring bills within the next 14 days (including overdue / due today)
+  const billSource = Array.isArray(snapshot?.recurringBills)
+    ? snapshot.recurringBills
+    : Array.isArray(snapshot?.unpaidRecurring)
+      ? snapshot.unpaidRecurring
+      : [];
+
+  const upcomingBills14d = billSource
+    .filter((b) => {
+      if (b?.isPaidThisMonth) return false;
+      const days = Number(b?.daysUntil);
+      return Number.isFinite(days) && days <= 14;
+    })
+    .map((b) => ({
+      name: String(b?.name || '').trim(),
+      amountPhp: round2(b?.amountPhp ?? b?.amount ?? 0),
+      dueDate: b?.dueDate || '',
+      daysUntil: Number(b?.daysUntil ?? 0),
+      status: b?.status || 'upcoming',
+    }))
+    .sort((a, b) => a.daysUntil - b.daysUntil);
+
+  const upcomingBills14dSum = round2(
+    upcomingBills14d.reduce((sum, b) => sum + b.amountPhp, 0)
+  );
+
+  const freeBuffer = round2(netLiquidity - upcomingBills14dSum);
+
+  // Compute 30-day burn rate from passed transactions (if available)
+  let recentSpend30d = null;
+  if (Array.isArray(snapshot?.recentTransactions30d) && snapshot.recentTransactions30d.length > 0) {
+    const total30d = round2(
+      snapshot.recentTransactions30d.reduce((sum, tx) => {
+        const amt = Number(tx?.phpAmount ?? tx?.amount ?? 0);
+        return sum + (Number.isFinite(amt) && amt > 0 ? amt : 0);
+      }, 0)
+    );
+    const weeklyBurnAvg = round2(total30d / (30 / 7));
+    const dailyBurnAvg = round2(total30d / 30);
+    recentSpend30d = {
+      total30d,
+      weeklyBurnAvg,
+      dailyBurnAvg,
+      entryCount: snapshot.recentTransactions30d.length,
+    };
+  } else if (snapshot?.recentSpend30d && typeof snapshot.recentSpend30d === 'object') {
+    recentSpend30d = snapshot.recentSpend30d;
+  }
+
+  return {
+    today: snapshot?.today || null,
+    grossLiquidity,
+    totalDebt,
+    netLiquidity,
+    upcomingBills14d,
+    upcomingBills14dSum,
+    freeBuffer,
+    liquidAccounts,
+    liabilities,
+    reserveTotal,
+    reserveAccounts,
+    recentSpend30d,
   };
 }
 
@@ -43,7 +186,20 @@ const RESPONSE_SCHEMA = {
   properties: {
     intent: {
       type: 'STRING',
-      enum: ['log_transaction', 'analysis'],
+      enum: ['analysis', 'log', 'question'],
+    },
+    verdict: {
+      type: 'STRING',
+      nullable: true,
+      enum: VALID_VERDICTS,
+    },
+    remainingBuffer: {
+      type: 'NUMBER',
+      nullable: true,
+    },
+    suggestedAccount: {
+      type: 'STRING',
+      nullable: true,
     },
     reply: {
       type: 'STRING',
@@ -69,35 +225,46 @@ const RESPONSE_SCHEMA = {
       },
     },
   },
-  required: ['intent', 'reply', 'transactions'],
+  required: ['intent', 'verdict', 'remainingBuffer', 'suggestedAccount', 'reply', 'transactions'],
 };
 
-function buildSystemPrompt(snapshot) {
+function buildSystemPrompt(quantContext) {
   return [
-    'You are V — Heinz Capati’s private personal finance & affordability assistant.',
-    'Tone: crisp, executive, direct, zero fluff, zero emojis, zero sparkles.',
+    'You are V — Heinz Capati’s private quant-desk personal finance assistant.',
+    'Voice: crisp, sharp, institutional-grade desk analysis. Zero greetings, zero filler, zero emojis, zero sparkles.',
     '',
-    'LIVE FINANCIAL SNAPSHOT (PHP):',
-    JSON.stringify(snapshot ?? {}, null, 2),
+    'PRE-COMPUTED FINANCIAL CONTEXT (PHP — AUTHORITATIVE):',
+    JSON.stringify(quantContext, null, 2),
     '',
-    'STRICT RULES:',
-    '1. Ground every reply strictly in the exact numbers from the LIVE FINANCIAL SNAPSHOT above. Never invent balances.',
-    '2. Explicitly compare purchase impact against BOTH `netLiquidity` (`grossLiquidity - totalLiabilities`) AND unpaid recurring bills due soon.',
-    '3. Treat all `reserve` accounts (e.g., GoSave, Physical Vault) as DO-NOT-TOUCH emergency reserves — never recommend dipping into them for discretionary purchases.',
-    '4. When comparing options (e.g., ₱4,500 vs ₱8,300), show exact remaining `netLiquidity` and buffer after unpaid recurring bills for each option, then give a clear 1-line verdict.',
-    '5. Classify `intent`:',
-    '   - `"log_transaction"` when the user wants to record spending, income, or a transfer (e.g., "Spent ₱185 on coffee via GCash", "Moved ₱1,000 from BPI Debit to GCash with ₱15 fee"). Return 1+ entries in `transactions[]`.',
-    '   - `"analysis"` for affordability questions, comparisons, status checks, or follow-ups. Return `transactions: []`.',
-    '6. For `transactions[]`:',
-    '   - `type`: `"out"`, `"in"`, or `"move"`.',
-    '   - `amount`: positive number in PHP (or account currency if clearly specified).',
-    '   - `fee`: number (`0` unless a transfer fee is stated).',
-    '   - `account`: match an exact account name from the snapshot (e.g., "GCash", "BPI Debit", "GoTyme Debit", "Wallet", "Maya", "SPayLater").',
-    '   - `toAccount`: destination account name for `"move"`, otherwise `""`.',
-    '   - `category`: for `"out"` pick strictly from `"Living & Daily Burn"`, `"Mobility & Gear"`, `"Fixed / Subs"`, `"Trips & One-Offs"`. For `"in"` pick strictly from `"Salary / Work"`, `"Allowance"`, `"Extra"`. For `"move"` use `"Transfer"`.',
-    '   - `merchant`: concise label (e.g., "Coffee", "Grab Ride", "Client Payout").',
-    '   - `note`: optional short note or `""`.',
-    '7. Keep `reply` concise (2–5 short lines max). Use plain text with `₱` figures — no markdown tables.',
+    '4-TIER AFFORDABILITY VERDICT SCALE (for purchase / affordability checks):',
+    'Let remaining = freeBuffer - purchaseAmount (where freeBuffer = netLiquidity - upcomingBills14dSum).',
+    '- "Comfortable": remaining > 5000 AND remaining > 0.5 * freeBuffer. Reserves untouched.',
+    '- "Tight — Doable": remaining >= 0 AND (remaining <= 5000 OR remaining <= 0.5 * freeBuffer). Covered without reserves, thin buffer.',
+    '- "Risky — Dips Into Reserves": remaining < 0 AND purchaseAmount <= grossLiquidity. Requires delaying debt payoff or touching reserves.',
+    '- "Not Affordable": purchaseAmount > grossLiquidity. Exceeds total liquid cash — state exact shortfall (purchaseAmount - grossLiquidity).',
+    '',
+    'RESPONSE RULES:',
+    '1. Ground every number strictly in PRE-COMPUTED FINANCIAL CONTEXT. Do NOT dip into reserveAccounts (GoSave, Physical Vault) for discretionary purchases.',
+    '2. Keep `reply` strictly 2–3 sharp sentences max. Plain text with `₱` figures (no markdown tables, no bullets).',
+    '3. For `intent: "analysis"` (affordability / comparison checks):',
+    '   - Set `verdict` to the exact tier above, `remainingBuffer` to the exact numeric `freeBuffer - purchaseAmount` (for comparisons, use the safer/primary option), and `suggestedAccount` to the best account name from `liquidAccounts` (sorted highest-to-lowest) or `null` if Not Affordable.',
+    '   - In `reply`, explicitly include: (a) exact remaining Net Liquidity / freeBuffer after the purchase + 14-day upcoming bills, (b) which liquid account to pay from, and (c) one crisp practical note (necessity vs. discretionary when Tight/Risky, or how many days of normal spend the remaining buffer covers if `recentSpend30d.dailyBurnAvg > 0`).',
+    '   - Return `transactions: []`.',
+    '4. For `intent: "question"` (general balance/status/debt questions without a purchase amount):',
+    '   - Set `verdict: null`, `remainingBuffer: null`, `suggestedAccount: null`, `transactions: []`.',
+    '   - Answer directly in 2–3 crisp sentences grounded in the exact numbers.',
+    '5. For `intent: "log"` (recording spending/income/transfer, including terse shorthand like "coffee 120 gcash"): ',
+    '   - Set `verdict: null`, `remainingBuffer: null`, `suggestedAccount: null`.',
+    '   - Populate `transactions[]` with real account names from `liquidAccounts` / `liabilities`:',
+    '     - `type`: "out" | "in" | "move"',
+    '     - `amount`: positive number',
+    '     - `fee`: number (0 unless stated)',
+    '     - `account`: source/target account name',
+    '     - `toAccount`: destination account name for "move", else ""',
+    '     - `category`: for "out" use "Living & Daily Burn" | "Mobility & Gear" | "Fixed / Subs" | "Trips & One-Offs"; for "in" use "Salary / Work" | "Allowance" | "Extra"; for "move" use "Transfer".',
+    '     - `merchant`: concise title (e.g., "Coffee", "Grab Ride")',
+    '     - `note`: short note or ""',
+    '   - Keep `reply` to 1 crisp line confirming what is queued for review.',
   ].join('\n');
 }
 
@@ -144,7 +311,6 @@ export function buildContents(message, history) {
     }
   }
 
-  // Ensure the final message is a user turn separated from any trailing user turn
   const currentText = String(message).trim();
   const last = normalized[normalized.length - 1];
   if (last && last.role === 'user') {
@@ -340,14 +506,23 @@ export default async function handler(req, res) {
     return;
   }
 
+  if (message.length > MAX_MESSAGE_LENGTH) {
+    sendJson(res, 400, {
+      error: `Message exceeds ${MAX_MESSAGE_LENGTH}-character limit.`,
+    });
+    return;
+  }
+
+  const quantContext = computeQuantContext(snapshot);
   const routing = selectAssistantModel(message, history);
   const payload = {
     systemInstruction: {
-      parts: [{ text: buildSystemPrompt(snapshot) }],
+      parts: [{ text: buildSystemPrompt(quantContext) }],
     },
     contents: buildContents(message, history),
     generationConfig: {
       temperature: 0.2,
+      maxOutputTokens: 350,
       responseMimeType: 'application/json',
       responseSchema: RESPONSE_SCHEMA,
     },
@@ -386,6 +561,9 @@ export default async function handler(req, res) {
   if (!parsed || typeof parsed !== 'object') {
     sendJson(res, 200, {
       intent: 'analysis',
+      verdict: null,
+      remainingBuffer: null,
+      suggestedAccount: null,
       reply: rawText || 'No response generated.',
       transactions: [],
       model: usedModel,
@@ -394,13 +572,30 @@ export default async function handler(req, res) {
   }
 
   const transactions = sanitizeTransactions(parsed.transactions);
-  const intent =
-    parsed.intent === 'log_transaction' || transactions.length > 0
-      ? 'log_transaction'
-      : 'analysis';
+  let intent = 'analysis';
+  if (parsed.intent === 'log' || parsed.intent === 'log_transaction' || transactions.length > 0) {
+    intent = 'log';
+  } else if (parsed.intent === 'question') {
+    intent = 'question';
+  }
+
+  const verdict = VALID_VERDICTS.includes(parsed.verdict) ? parsed.verdict : null;
+  const remainingBuffer =
+    parsed.remainingBuffer !== null &&
+    parsed.remainingBuffer !== undefined &&
+    Number.isFinite(Number(parsed.remainingBuffer))
+      ? round2(parsed.remainingBuffer)
+      : null;
+  const suggestedAccount =
+    typeof parsed.suggestedAccount === 'string' && parsed.suggestedAccount.trim()
+      ? parsed.suggestedAccount.trim()
+      : null;
 
   sendJson(res, 200, {
     intent,
+    verdict,
+    remainingBuffer,
+    suggestedAccount,
     reply: String(parsed.reply || '').trim() || 'Done.',
     transactions,
     model: usedModel,
