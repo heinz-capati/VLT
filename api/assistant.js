@@ -1,13 +1,8 @@
 // Vercel Serverless Function: /api/assistant
 // Reads GEMINI_API_KEY strictly on the server — never exposed to the client.
 
-const LOG_MODELS = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-2.5-flash'];
-const ANALYSIS_MODELS = [
-  'gemini-3.8-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-];
+const LOG_MODELS = ['gemini-3.5-flash-lite'];
+const ANALYSIS_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
 
 const VALID_VERDICTS = [
   'Comfortable',
