@@ -8,6 +8,8 @@ import {
   getLocalDateString,
   getNextDueInfo,
   getRemainingDaysInMonth,
+  getVaultHoldingAmount,
+  isMultiCurrencyVault,
 } from '../lib/format';
 import {
   OUT_CATEGORIES,
@@ -27,6 +29,7 @@ const RECURRING_KEY = 'vlt-preview-recurring-v1';
 const BUDGETS_KEY = 'vlt-preview-budgets-v1';
 const CREDIT_LIMIT_MIGRATION_KEY = 'vlt-migrated-credit-limit-v1';
 const VAULT_MIGRATION_KEY = 'vlt-migrated-vault-v1';
+const VAULT_PHP_DEDUP_KEY = 'vlt-migrated-vault-php-dedup-v1';
 
 const FinanceContext = createContext(null);
 
@@ -147,38 +150,57 @@ function sortTransactions(list) {
 
 function computeBalanceDeltas(tx, accountsById) {
   const deltas = {};
-  const addDelta = (accId, d) => {
+  const addDelta = (accId, d, currency = 'PHP') => {
     if (!accId || !d) return;
-    deltas[accId] = (deltas[accId] ?? 0) + d;
+    const code = String(currency || 'PHP').trim().toUpperCase();
+    const prev = deltas[accId];
+    if (prev) {
+      prev.delta += d;
+    } else {
+      deltas[accId] = { delta: d, currency: code };
+    }
   };
 
   if (tx.type === 'out') {
     const fromAcc = accountsById.get(tx.from_account_id);
     if (fromAcc) {
-      addDelta(fromAcc.id, fromAcc.tier === 'liability' ? tx.amount : -tx.amount);
+      const cur = isMultiCurrencyVault(fromAcc) ? tx.currency || 'PHP' : fromAcc.currency;
+      addDelta(fromAcc.id, fromAcc.tier === 'liability' ? tx.amount : -tx.amount, cur);
     }
   } else if (tx.type === 'in') {
     const toAcc = accountsById.get(tx.to_account_id);
     if (toAcc) {
-      addDelta(toAcc.id, toAcc.tier === 'liability' ? -tx.amount : tx.amount);
+      const cur = isMultiCurrencyVault(toAcc) ? tx.currency || 'PHP' : toAcc.currency;
+      addDelta(toAcc.id, toAcc.tier === 'liability' ? -tx.amount : tx.amount, cur);
     }
   } else if (tx.type === 'move') {
     const fromAcc = accountsById.get(tx.from_account_id);
     const toAcc = accountsById.get(tx.to_account_id);
+    const fromCur = fromAcc
+      ? isMultiCurrencyVault(fromAcc)
+        ? tx.currency || 'PHP'
+        : fromAcc.currency
+      : tx.currency || 'PHP';
+    const fromFx = fromAcc
+      ? isMultiCurrencyVault(fromAcc)
+        ? 1
+        : fromAcc.fx_rate ?? tx.fx_rate ?? 1
+      : tx.fx_rate ?? 1;
     if (fromAcc) {
       const totalFrom = tx.amount + (tx.fee || 0);
-      addDelta(fromAcc.id, fromAcc.tier === 'liability' ? totalFrom : -totalFrom);
+      addDelta(fromAcc.id, fromAcc.tier === 'liability' ? totalFrom : -totalFrom, fromCur);
     }
     if (toAcc) {
-      const fromFx = fromAcc?.fx_rate ?? tx.fx_rate ?? 1;
-      const toFx = toAcc.fx_rate || 1;
+      const toCur = isMultiCurrencyVault(toAcc) ? 'PHP' : toAcc.currency;
+      const toFx = isMultiCurrencyVault(toAcc) ? 1 : toAcc.fx_rate || 1;
       const toAmount = (tx.amount * fromFx) / toFx;
-      addDelta(toAcc.id, toAcc.tier === 'liability' ? -toAmount : toAmount);
+      addDelta(toAcc.id, toAcc.tier === 'liability' ? -toAmount : toAmount, toCur);
     }
   } else if (tx.type === 'sync') {
     const targetAcc = accountsById.get(tx.from_account_id);
     if (targetAcc) {
-      addDelta(targetAcc.id, tx.adjustment);
+      const cur = isMultiCurrencyVault(targetAcc) ? tx.currency || 'PHP' : targetAcc.currency;
+      addDelta(targetAcc.id, tx.adjustment, cur);
     }
   }
 
@@ -187,11 +209,74 @@ function computeBalanceDeltas(tx, accountsById) {
 
 function applyDeltas(accounts, deltas, sign = 1) {
   return accounts.map((acc) => {
-    const delta = deltas[acc.id];
-    if (!delta) return acc;
-    const nextBalance = Math.round((acc.balance + delta * sign) * 10000) / 10000;
+    const entry = deltas[acc.id];
+    if (!entry) return acc;
+    const rawDelta = typeof entry === 'number' ? entry : entry.delta;
+    if (!rawDelta) return acc;
+    const applied = rawDelta * sign;
+
+    if (isMultiCurrencyVault(acc)) {
+      const targetCur = String(
+        (typeof entry === 'object' && entry.currency) || 'PHP'
+      )
+        .trim()
+        .toUpperCase();
+      const hasHolding = acc.vault_holdings.some(
+        (h) => String(h.currency || '').trim().toUpperCase() === targetCur
+      );
+      let nextHoldings;
+      if (hasHolding) {
+        nextHoldings = acc.vault_holdings.map((h) => {
+          if (String(h.currency || '').trim().toUpperCase() !== targetCur) return h;
+          return {
+            ...h,
+            amount: Math.max(0, Math.round((Number(h.amount || 0) + applied) * 10000) / 10000),
+          };
+        });
+      } else if (applied > 0) {
+        nextHoldings = [
+          ...acc.vault_holdings,
+          normalizeHolding(
+            {
+              id: makeLocalId('vh'),
+              currency: targetCur,
+              amount: Math.round(applied * 10000) / 10000,
+              fx_rate: 1,
+            },
+            acc.vault_holdings.length
+          ),
+        ];
+      } else {
+        nextHoldings = acc.vault_holdings;
+      }
+      const nextBalance = Math.round(sumVaultHoldings(nextHoldings) * 100) / 100;
+      return { ...acc, vault_holdings: nextHoldings, balance: nextBalance };
+    }
+
+    const nextBalance = Math.round((acc.balance + applied) * 10000) / 10000;
     return { ...acc, balance: nextBalance };
   });
+}
+
+function clearDuplicatedVaultPhpHolding(accountList) {
+  const modifiedVaults = [];
+  const nextAccounts = accountList.map((acc) => {
+    if (!isMultiCurrencyVault(acc)) return acc;
+    const hasDupPhp = acc.vault_holdings.some(
+      (h) =>
+        String(h.currency || '').trim().toUpperCase() === 'PHP' &&
+        Math.abs(Number(h.amount || 0) - 800) < 0.01
+    );
+    if (!hasDupPhp) return acc;
+    const nextHoldings = acc.vault_holdings.map((h) =>
+      String(h.currency || '').trim().toUpperCase() === 'PHP' ? { ...h, amount: 0 } : h
+    );
+    const nextBalance = Math.round(sumVaultHoldings(nextHoldings) * 100) / 100;
+    const updated = { ...acc, vault_holdings: nextHoldings, balance: nextBalance };
+    modifiedVaults.push(updated);
+    return updated;
+  });
+  return { nextAccounts, modifiedVaults };
 }
 
 function persistKey(key, value) {
@@ -264,6 +349,15 @@ function loadPreviewData() {
         localStorage.setItem(VAULT_MIGRATION_KEY, '1');
       }
 
+      if (!localStorage.getItem(VAULT_PHP_DEDUP_KEY)) {
+        const { nextAccounts, modifiedVaults } = clearDuplicatedVaultPhpHolding(accounts);
+        if (modifiedVaults.length > 0) {
+          accounts = nextAccounts;
+          migrated = true;
+        }
+        localStorage.setItem(VAULT_PHP_DEDUP_KEY, '1');
+      }
+
       if (migrated) {
         persistKey(ACCOUNTS_KEY, accounts);
       }
@@ -280,6 +374,7 @@ function loadPreviewData() {
     try {
       localStorage.setItem(CREDIT_LIMIT_MIGRATION_KEY, '1');
       localStorage.setItem(VAULT_MIGRATION_KEY, '1');
+      localStorage.setItem(VAULT_PHP_DEDUP_KEY, '1');
     } catch {
       // ignore storage errors
     }
@@ -722,9 +817,49 @@ export function FinanceProvider({ children }) {
           holdingsByAcc.set(h.account_id, list);
         }
 
-        const remoteAccounts = rawAccounts.map((row) =>
+        let remoteAccounts = rawAccounts.map((row) =>
           fromDbAccount(row, holdingsByAcc.get(row.id) ?? [])
         );
+
+        if (user) {
+          const remoteDedupKey = `${VAULT_PHP_DEDUP_KEY}:${user.id}`;
+          let alreadyDeduped = false;
+          try {
+            alreadyDeduped = localStorage.getItem(remoteDedupKey) === '1';
+          } catch {
+            alreadyDeduped = false;
+          }
+          if (!alreadyDeduped) {
+            const { nextAccounts, modifiedVaults } =
+              clearDuplicatedVaultPhpHolding(remoteAccounts);
+            if (modifiedVaults.length > 0) {
+              remoteAccounts = nextAccounts;
+              const nowIso = new Date().toISOString();
+              for (const vaultAcc of modifiedVaults) {
+                const { error: vhUpdErr } = await supabase
+                  .from('vault_holdings')
+                  .update({ amount: 0, updated_at: nowIso })
+                  .eq('user_id', user.id)
+                  .eq('account_id', vaultAcc.id)
+                  .eq('currency', 'PHP');
+                if (vhUpdErr) setError(vhUpdErr.message);
+
+                const { error: accUpdErr } = await supabase
+                  .from('accounts')
+                  .update({ balance: vaultAcc.balance })
+                  .eq('id', vaultAcc.id)
+                  .eq('user_id', user.id);
+                if (accUpdErr) setError(accUpdErr.message);
+              }
+            }
+            try {
+              localStorage.setItem(remoteDedupKey, '1');
+            } catch {
+              // ignore storage errors
+            }
+          }
+        }
+
         const accountsById = new Map(remoteAccounts.map((a) => [a.id, a]));
         const remoteTransactions = sortTransactions(
           (txRes.data ?? []).map((row) => fromDbTransaction(row, accountsById))
@@ -922,9 +1057,41 @@ export function FinanceProvider({ children }) {
       for (const accId of uniqueIds) {
         const acc = nextAccounts.find((a) => a.id === accId);
         if (!acc) continue;
+        let nextBalance = acc.balance;
+        if (isMultiCurrencyVault(acc)) {
+          const nowIso = new Date().toISOString();
+          for (const h of acc.vault_holdings) {
+            const cur = String(h.currency || 'PHP').trim().toUpperCase();
+            const { data: updatedRows, error: vhUpdErr } = await supabase
+              .from('vault_holdings')
+              .update({
+                amount: Number(h.amount || 0),
+                fx_rate: Number(h.fx_rate || 1),
+                updated_at: nowIso,
+              })
+              .eq('user_id', user.id)
+              .eq('account_id', acc.id)
+              .eq('currency', cur)
+              .select('id');
+            if (vhUpdErr) {
+              setError(vhUpdErr.message);
+            } else if (!updatedRows || updatedRows.length === 0) {
+              const { error: vhInsErr } = await supabase.from('vault_holdings').insert({
+                user_id: user.id,
+                account_id: acc.id,
+                currency: cur,
+                amount: Number(h.amount || 0),
+                fx_rate: Number(h.fx_rate || 1),
+                updated_at: nowIso,
+              });
+              if (vhInsErr) setError(vhInsErr.message);
+            }
+          }
+          nextBalance = Math.round(sumVaultHoldings(acc.vault_holdings) * 100) / 100;
+        }
         const { error: updErr } = await supabase
           .from('accounts')
-          .update({ balance: acc.balance })
+          .update({ balance: nextBalance })
           .eq('id', acc.id)
           .eq('user_id', user.id);
         if (updErr) setError(updErr.message);
@@ -1209,7 +1376,10 @@ export function FinanceProvider({ children }) {
 
       if (type === 'sync' && primaryAcc) {
         const actual = Number(input.actual_balance ?? input.amount) || 0;
-        adjustment = Math.round((actual - primaryAcc.balance) * 10000) / 10000;
+        const baseline = isMultiCurrencyVault(primaryAcc)
+          ? getVaultHoldingAmount(primaryAcc, currency)
+          : primaryAcc.balance;
+        adjustment = Math.round((actual - baseline) * 10000) / 10000;
         amount = Math.abs(adjustment);
       }
 
@@ -1717,6 +1887,7 @@ export function FinanceProvider({ children }) {
     try {
       localStorage.setItem(CREDIT_LIMIT_MIGRATION_KEY, '1');
       localStorage.setItem(VAULT_MIGRATION_KEY, '1');
+      localStorage.setItem(VAULT_PHP_DEDUP_KEY, '1');
     } catch {
       // ignore storage errors
     }

@@ -206,9 +206,9 @@ export function createSeedAccounts() {
       tier: 'reserve',
       currency: 'PHP',
       fx_rate: 1,
-      balance: 14741,
+      balance: 13941,
       vault_holdings: [
-        { id: 'vh-php', currency: 'PHP', amount: 800, fx_rate: 1 },
+        { id: 'vh-php', currency: 'PHP', amount: 0, fx_rate: 1 },
         { id: 'vh-usd', currency: 'USD', amount: 200, fx_rate: 62 },
         { id: 'vh-vnd', currency: 'VND', amount: 670000, fx_rate: 0.0023 },
       ],

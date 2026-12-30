@@ -4,7 +4,7 @@ import BrandLogo from './BrandLogo';
 import { useFinance } from '../context/FinanceContext';
 import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import { IN_SOURCES, OUT_CATEGORIES } from '../lib/seedData';
-import { formatShortCategory } from '../lib/format';
+import { formatCurrency, formatShortCategory, getAccountModalBalance } from '../lib/format';
 import { SAMPLE_STATEMENT_TEXT, parseStatementText } from '../lib/statementParser';
 
 function StagingBody({ onClose }) {
@@ -240,6 +240,10 @@ function StagingBody({ onClose }) {
                 <div className="no-scrollbar flex gap-1.5 overflow-x-auto pb-0.5">
                   {accounts.map((acc) => {
                     const active = row.account_id === acc.id;
+                    const info = getAccountModalBalance(acc, {
+                      currency: 'PHP',
+                      context: row.type === 'out' ? 'spend' : 'default',
+                    });
                     return (
                       <button
                         key={acc.id}
@@ -258,7 +262,21 @@ function StagingBody({ onClose }) {
                           surface="dark"
                           active={active}
                         />
-                        <span className="whitespace-nowrap">{acc.name}</span>
+                        <span className="whitespace-nowrap">{info.label}</span>
+                        <span
+                          aria-hidden="true"
+                          className={active ? 'text-white/40' : 'text-zinc-600'}
+                        >
+                          ·
+                        </span>
+                        <span
+                          className={`num whitespace-nowrap font-mono text-[11px] font-medium ${
+                            active ? 'text-zinc-200' : 'text-zinc-400'
+                          }`}
+                        >
+                          {formatCurrency(info.amount, info.currency)}
+                          {info.suffix ? ` ${info.suffix}` : ''}
+                        </span>
                       </button>
                     );
                   })}

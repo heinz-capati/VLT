@@ -5,7 +5,61 @@ import BrandLogo from './BrandLogo';
 import { useFinance } from '../context/FinanceContext';
 import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import { IN_SOURCES, OUT_CATEGORIES } from '../lib/seedData';
-import { formatCurrency, formatPHP, formatShortCategory, getLocalDateString } from '../lib/format';
+import {
+  formatCurrency,
+  formatPHP,
+  formatShortCategory,
+  getAccountModalBalance,
+  getLocalDateString,
+  getVaultHoldingAmount,
+  isMultiCurrencyVault,
+} from '../lib/format';
+
+function BalanceProjection({ account, delta, note = '' }) {
+  if (!account || !Number.isFinite(delta) || delta === 0) return null;
+
+  const isVault = isMultiCurrencyVault(account);
+  const currency = isVault ? 'PHP' : String(account.currency || 'PHP').trim().toUpperCase();
+  const current = isVault ? getVaultHoldingAmount(account, 'PHP') : Number(account.balance || 0);
+  const isLiability = account.tier === 'liability';
+  const creditLimit = Number(account.credit_limit || 0);
+
+  if (isLiability) {
+    const nextOwed = Math.round((current + delta) * 100) / 100;
+    const exceedsLimit = creditLimit > 0 && delta > 0 && nextOwed > creditLimit;
+    const overpaid = delta < 0 && nextOwed < 0;
+    return (
+      <p
+        className={`num mt-1.5 font-mono text-[11px] font-medium ${
+          exceedsLimit
+            ? 'text-obs-loss'
+            : overpaid
+              ? 'text-amber-400'
+              : 'text-zinc-400'
+        }`}
+      >
+        Owed: {formatCurrency(current, currency)} → {formatCurrency(nextOwed, currency)}
+        {note ? ` · ${note}` : ''}
+        {exceedsLimit ? ' · Exceeds limit' : overpaid ? ' · Overpayment' : ''}
+      </p>
+    );
+  }
+
+  const projected = Math.round((current + delta) * 100) / 100;
+  const exceeds = delta < 0 && projected < 0;
+
+  return (
+    <p
+      className={`num mt-1.5 font-mono text-[11px] font-medium ${
+        exceeds ? 'text-obs-loss' : 'text-zinc-400'
+      }`}
+    >
+      {formatCurrency(current, currency)} → {formatCurrency(projected, currency)}
+      {note ? ` · ${note}` : ''}
+      {exceeds ? ' · Exceeds available' : ''}
+    </p>
+  );
+}
 
 const MODES = [
   { id: 'out', label: 'OUT', cta: 'Record Outflow' },
@@ -42,8 +96,15 @@ function QuickAddBody({ mode, initialAccountId, onClose }) {
   const defaultMoveDest =
     toPool.find((a) => a.id !== initialFrom?.id) ?? toPool[0] ?? null;
 
+  const getEffectiveBalance = (acc) => {
+    if (!acc) return 0;
+    return isMultiCurrencyVault(acc)
+      ? getVaultHoldingAmount(acc, 'PHP')
+      : Number(acc.balance ?? 0);
+  };
+
   const [amount, setAmount] = useState(() =>
-    mode === 'sync' && initialFrom ? String(initialFrom.balance ?? 0) : ''
+    mode === 'sync' && initialFrom ? String(getEffectiveBalance(initialFrom)) : ''
   );
   const [fromId, setFromId] = useState(initialFrom?.id ?? '');
   const [toId, setToId] = useState(
@@ -69,12 +130,13 @@ function QuickAddBody({ mode, initialAccountId, onClose }) {
   const numericFee = mode === 'move' && showFee ? Math.max(0, Number(fee) || 0) : 0;
 
   // For SYNC mode: amount input holds the actual balance
+  const syncBaseline = fromAcc ? getEffectiveBalance(fromAcc) : 0;
   const actualBalance = amount === '' ? NaN : Number(amount);
   const syncDelta =
     mode === 'sync' && fromAcc && Number.isFinite(actualBalance)
-      ? Math.round((actualBalance - fromAcc.balance) * 10000) / 10000
+      ? Math.round((actualBalance - syncBaseline) * 10000) / 10000
       : 0;
-  const syncDeltaPhp = syncDelta * (fromAcc?.fx_rate || 1);
+  const syncDeltaPhp = syncDelta * (isMultiCurrencyVault(fromAcc) ? 1 : fromAcc?.fx_rate || 1);
 
   const activeMode = MODES.find((m) => m.id === mode) ?? MODES[0];
   const repeatList =
@@ -114,7 +176,7 @@ function QuickAddBody({ mode, initialAccountId, onClose }) {
   function handleSelectFrom(acc) {
     setFromId(acc.id);
     if (mode === 'sync') {
-      setAmount(String(acc.balance ?? 0));
+      setAmount(String(getEffectiveBalance(acc)));
     }
     if (mode === 'move' && acc.id === toId) {
       const alt = accounts.find((a) => a.id !== acc.id);
@@ -229,9 +291,16 @@ function QuickAddBody({ mode, initialAccountId, onClose }) {
 
         {mode === 'sync' && fromAcc && (
           <div className="flex items-center justify-between rounded-xl border border-obs-line bg-obs-bg px-3.5 py-2.5">
-            <span className="micro text-obs-muted">Current VLT Balance</span>
+            <span className="micro text-obs-muted">
+              {isMultiCurrencyVault(fromAcc)
+                ? 'Current VLT Balance (PHP)'
+                : 'Current VLT Balance'}
+            </span>
             <span className="num text-sm font-semibold text-obs-ink">
-              {formatCurrency(fromAcc.balance, fromAcc.currency)}
+              {formatCurrency(
+                getEffectiveBalance(fromAcc),
+                isMultiCurrencyVault(fromAcc) ? 'PHP' : fromAcc.currency
+              )}
             </span>
           </div>
         )}
@@ -292,12 +361,21 @@ function QuickAddBody({ mode, initialAccountId, onClose }) {
 
         {mode === 'out' && (
           <>
-            <AccountChipPicker
-              label="From Account"
-              accounts={outAccounts}
-              selectedId={fromAcc?.id}
-              onSelect={handleSelectFrom}
-            />
+            <div>
+              <AccountChipPicker
+                label="From Account"
+                accounts={outAccounts}
+                selectedId={fromAcc?.id}
+                balanceContext="spend"
+                onSelect={handleSelectFrom}
+              />
+              {numericAmount > 0 && fromAcc && (
+                <BalanceProjection
+                  account={fromAcc}
+                  delta={fromAcc.tier === 'liability' ? numericAmount : -numericAmount}
+                />
+              )}
+            </div>
 
             <div>
               <span className="micro mb-1.5 block text-obs-muted">Bucket / Category</span>
@@ -382,12 +460,17 @@ function QuickAddBody({ mode, initialAccountId, onClose }) {
 
         {mode === 'in' && (
           <>
-            <AccountChipPicker
-              label="To Account"
-              accounts={inAccounts}
-              selectedId={toAcc?.id}
-              onSelect={(acc) => setToId(acc.id)}
-            />
+            <div>
+              <AccountChipPicker
+                label="To Account"
+                accounts={inAccounts}
+                selectedId={toAcc?.id}
+                onSelect={(acc) => setToId(acc.id)}
+              />
+              {numericAmount > 0 && toAcc && (
+                <BalanceProjection account={toAcc} delta={numericAmount} />
+              )}
+            </div>
 
             <div>
               <span className="micro mb-1.5 block text-obs-muted">Source Tag</span>
@@ -445,19 +528,49 @@ function QuickAddBody({ mode, initialAccountId, onClose }) {
 
         {mode === 'move' && (
           <>
-            <AccountChipPicker
-              label="From Account"
-              accounts={accounts}
-              selectedId={fromAcc?.id}
-              onSelect={handleSelectFrom}
-            />
-            <AccountChipPicker
-              label="To Account"
-              accounts={accounts}
-              selectedId={toAcc?.id}
-              disabledId={fromAcc?.id}
-              onSelect={(acc) => setToId(acc.id)}
-            />
+            <div>
+              <AccountChipPicker
+                label="From Account"
+                accounts={accounts}
+                selectedId={fromAcc?.id}
+                onSelect={handleSelectFrom}
+              />
+              {numericAmount > 0 && fromAcc && (
+                <BalanceProjection
+                  account={fromAcc}
+                  delta={
+                    fromAcc.tier === 'liability'
+                      ? numericAmount + numericFee
+                      : -(numericAmount + numericFee)
+                  }
+                  note={
+                    numericFee > 0
+                      ? `incl. ${formatCurrency(numericFee, activeCurrency)} fee`
+                      : ''
+                  }
+                />
+              )}
+            </div>
+            <div>
+              <AccountChipPicker
+                label="To Account"
+                accounts={accounts}
+                selectedId={toAcc?.id}
+                disabledId={fromAcc?.id}
+                balanceContext="repay"
+                onSelect={(acc) => setToId(acc.id)}
+              />
+              {numericAmount > 0 && toAcc && fromAcc && !moveSameAccount && (
+                <BalanceProjection
+                  account={toAcc}
+                  delta={
+                    ((numericAmount * (isMultiCurrencyVault(fromAcc) ? 1 : fromAcc.fx_rate || 1)) /
+                      (isMultiCurrencyVault(toAcc) ? 1 : toAcc.fx_rate || 1)) *
+                    (toAcc.tier === 'liability' ? -1 : 1)
+                  }
+                />
+              )}
+            </div>
 
             <div>
               <button
@@ -492,18 +605,6 @@ function QuickAddBody({ mode, initialAccountId, onClose }) {
                     className="num h-11 w-full rounded-xl border border-obs-line-strong bg-obs-bg px-3.5 text-base text-obs-ink outline-none placeholder:text-zinc-500 focus:border-white/40"
                   />
                 </div>
-              )}
-
-              {numericAmount > 0 && fromAcc && toAcc && !moveSameAccount && (
-                <p className="num mt-2 text-[11px] font-medium text-obs-muted">
-                  Deducts {formatCurrency(numericAmount + numericFee, fromAcc.currency)} from{' '}
-                  {fromAcc.name} → adds{' '}
-                  {formatCurrency(
-                    (numericAmount * (fromAcc.fx_rate || 1)) / (toAcc.fx_rate || 1),
-                    toAcc.currency
-                  )}{' '}
-                  to {toAcc.name}
-                </p>
               )}
             </div>
           </>

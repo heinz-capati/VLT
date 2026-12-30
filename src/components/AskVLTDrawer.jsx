@@ -17,11 +17,15 @@ import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import { IN_SOURCES, OUT_CATEGORIES } from '../lib/seedData';
 import {
   addDaysLocal,
+  formatCurrency,
   formatShortCategory,
   formatTickerPHP,
+  getAccountModalBalance,
   getLocalDateString,
   getNextDueInfo,
   getPhpValue,
+  getVaultHoldingAmount,
+  isMultiCurrencyVault,
 } from '../lib/format';
 
 const VERDICT_STYLES = {
@@ -106,10 +110,20 @@ function normalizeDraftTransaction(raw, accounts) {
   };
 }
 
-function DarkAccountDropdown({ id, label, accounts, selectedId, onSelect }) {
+function DarkAccountDropdown({
+  id,
+  label,
+  accounts,
+  selectedId,
+  balanceContext = 'default',
+  onSelect,
+}) {
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
   const selected = accounts.find((a) => a.id === selectedId) ?? accounts[0] ?? null;
+  const selectedInfo = selected
+    ? getAccountModalBalance(selected, { currency: 'PHP', context: balanceContext })
+    : null;
 
   useEffect(() => {
     if (!open) return undefined;
@@ -144,7 +158,18 @@ function DarkAccountDropdown({ id, label, accounts, selectedId, onSelect }) {
               active
             />
           )}
-          <span className="truncate">{selected?.name ?? 'Select'}</span>
+          <span className="truncate">{selectedInfo?.label ?? 'Select'}</span>
+          {selectedInfo && (
+            <>
+              <span aria-hidden="true" className="shrink-0 text-zinc-600">
+                ·
+              </span>
+              <span className="num shrink-0 font-mono text-[11px] font-medium text-zinc-400">
+                {formatCurrency(selectedInfo.amount, selectedInfo.currency)}
+                {selectedInfo.suffix ? ` ${selectedInfo.suffix}` : ''}
+              </span>
+            </>
+          )}
         </span>
         <ChevronDown
           className={`h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform ${
@@ -155,9 +180,13 @@ function DarkAccountDropdown({ id, label, accounts, selectedId, onSelect }) {
       </button>
 
       {open && (
-        <ul className="no-scrollbar absolute left-0 right-0 z-20 mt-1 max-h-44 overflow-y-auto rounded-xl border border-white/15 bg-[#111113] p-1 shadow-2xl">
+        <ul className="no-scrollbar absolute left-0 right-0 z-20 mt-1 max-h-48 overflow-y-auto rounded-xl border border-white/15 bg-[#111113] p-1 shadow-2xl">
           {accounts.map((acc) => {
             const active = acc.id === selected?.id;
+            const info = getAccountModalBalance(acc, {
+              currency: 'PHP',
+              context: balanceContext,
+            });
             return (
               <li key={acc.id}>
                 <button
@@ -180,9 +209,15 @@ function DarkAccountDropdown({ id, label, accounts, selectedId, onSelect }) {
                       surface="dark"
                       active={active}
                     />
-                    <span className="truncate">{acc.name}</span>
+                    <span className="truncate">{info.label}</span>
                   </span>
-                  {active && <Check className="h-3.5 w-3.5 shrink-0 text-white" strokeWidth={2.25} />}
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    <span className="num font-mono text-[11px] font-medium text-zinc-400">
+                      {formatCurrency(info.amount, info.currency)}
+                      {info.suffix ? ` ${info.suffix}` : ''}
+                    </span>
+                    {active && <Check className="h-3.5 w-3.5 shrink-0 text-white" strokeWidth={2.25} />}
+                  </span>
                 </button>
               </li>
             );
@@ -190,6 +225,48 @@ function DarkAccountDropdown({ id, label, accounts, selectedId, onSelect }) {
         </ul>
       )}
     </div>
+  );
+}
+
+function DraftBalancePreview({ account, delta }) {
+  if (!account || !Number.isFinite(delta) || delta === 0) return null;
+  const isVault = isMultiCurrencyVault(account);
+  const currency = isVault ? 'PHP' : String(account.currency || 'PHP').trim().toUpperCase();
+  const current = isVault ? getVaultHoldingAmount(account, 'PHP') : Number(account.balance || 0);
+  const isLiability = account.tier === 'liability';
+  const creditLimit = Number(account.credit_limit || 0);
+
+  if (isLiability) {
+    const nextOwed = Math.round((current + delta) * 100) / 100;
+    const exceedsLimit = creditLimit > 0 && delta > 0 && nextOwed > creditLimit;
+    const overpaid = delta < 0 && nextOwed < 0;
+    return (
+      <p
+        className={`num mt-1 font-mono text-[11px] font-medium ${
+          exceedsLimit
+            ? 'text-obs-loss'
+            : overpaid
+              ? 'text-amber-400'
+              : 'text-zinc-400'
+        }`}
+      >
+        Owed: {formatCurrency(current, currency)} → {formatCurrency(nextOwed, currency)}
+        {exceedsLimit ? ' · Exceeds limit' : overpaid ? ' · Overpayment' : ''}
+      </p>
+    );
+  }
+
+  const projected = Math.round((current + delta) * 100) / 100;
+  const exceeds = delta < 0 && projected < 0;
+  return (
+    <p
+      className={`num mt-1 font-mono text-[11px] font-medium ${
+        exceeds ? 'text-obs-loss' : 'text-zinc-400'
+      }`}
+    >
+      {formatCurrency(current, currency)} → {formatCurrency(projected, currency)}
+      {exceeds ? ' · Exceeds available' : ''}
+    </p>
   );
 }
 
@@ -215,6 +292,9 @@ function TransactionConfirmCard({ draft, accounts, onChange, onConfirm, onDismis
 
   const categories = draft.type === 'in' ? IN_SOURCES : OUT_CATEGORIES;
   const amountNum = Number(draft.amount) || 0;
+  const feeNum = draft.type === 'move' ? Math.max(0, Number(draft.fee) || 0) : 0;
+  const fromAccountObj = accounts.find((a) => a.id === draft.accountId) ?? accounts[0] ?? null;
+  const toAccountObj = accounts.find((a) => a.id === draft.toAccountId) ?? accounts[0] ?? null;
   const canConfirm =
     amountNum > 0 &&
     Boolean(draft.accountId) &&
@@ -309,7 +389,7 @@ function TransactionConfirmCard({ draft, accounts, onChange, onConfirm, onDismis
       {/* Account pickers */}
       {draft.type === 'move' ? (
         <div className="space-y-2">
-          <div className="grid grid-cols-2 gap-2">
+          <div>
             <DarkAccountDropdown
               id={`${draft.id}-from`}
               label="From"
@@ -317,13 +397,36 @@ function TransactionConfirmCard({ draft, accounts, onChange, onConfirm, onDismis
               selectedId={draft.accountId}
               onSelect={(accountId) => onChange({ accountId })}
             />
+            {amountNum > 0 && fromAccountObj && (
+              <DraftBalancePreview
+                account={fromAccountObj}
+                delta={
+                  fromAccountObj.tier === 'liability'
+                    ? amountNum + feeNum
+                    : -(amountNum + feeNum)
+                }
+              />
+            )}
+          </div>
+          <div>
             <DarkAccountDropdown
               id={`${draft.id}-to`}
               label="To"
               accounts={accounts}
               selectedId={draft.toAccountId}
+              balanceContext="repay"
               onSelect={(toAccountId) => onChange({ toAccountId })}
             />
+            {amountNum > 0 && toAccountObj && fromAccountObj && draft.toAccountId !== draft.accountId && (
+              <DraftBalancePreview
+                account={toAccountObj}
+                delta={
+                  ((amountNum * (isMultiCurrencyVault(fromAccountObj) ? 1 : fromAccountObj.fx_rate || 1)) /
+                    (isMultiCurrencyVault(toAccountObj) ? 1 : toAccountObj.fx_rate || 1)) *
+                  (toAccountObj.tier === 'liability' ? -1 : 1)
+                }
+              />
+            )}
           </div>
           <div>
             <label
@@ -347,13 +450,30 @@ function TransactionConfirmCard({ draft, accounts, onChange, onConfirm, onDismis
           </div>
         </div>
       ) : (
-        <DarkAccountDropdown
-          id={`${draft.id}-acc`}
-          label={draft.type === 'in' ? 'To Account' : 'From Account'}
-          accounts={accounts}
-          selectedId={draft.accountId}
-          onSelect={(accountId) => onChange({ accountId })}
-        />
+        <div>
+          <DarkAccountDropdown
+            id={`${draft.id}-acc`}
+            label={draft.type === 'in' ? 'To Account' : 'From Account'}
+            accounts={accounts}
+            selectedId={draft.accountId}
+            balanceContext={draft.type === 'out' ? 'spend' : 'default'}
+            onSelect={(accountId) => onChange({ accountId })}
+          />
+          {amountNum > 0 && fromAccountObj && (
+            <DraftBalancePreview
+              account={fromAccountObj}
+              delta={
+                draft.type === 'in'
+                  ? fromAccountObj.tier === 'liability'
+                    ? -amountNum
+                    : amountNum
+                  : fromAccountObj.tier === 'liability'
+                    ? amountNum
+                    : -amountNum
+              }
+            />
+          )}
+        </div>
       )}
 
       {/* Category pills (out / in only) */}

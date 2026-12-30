@@ -29,7 +29,78 @@ export function formatTickerPHP(amount) {
   return phpFormatter.format(num);
 }
 
+export function isMultiCurrencyVault(account) {
+  return Array.isArray(account?.vault_holdings);
+}
+
+export function getVaultHoldingAmount(account, currency = 'PHP') {
+  if (!isMultiCurrencyVault(account)) return 0;
+  const code = String(currency || 'PHP').trim().toUpperCase();
+  const holding = account.vault_holdings.find(
+    (h) => String(h?.currency || '').trim().toUpperCase() === code
+  );
+  return holding ? Number(holding.amount || 0) : 0;
+}
+
+export function getVaultTotalPhp(account) {
+  if (!isMultiCurrencyVault(account)) {
+    return Math.round(Number(account?.balance || 0) * Number(account?.fx_rate || 1) * 100) / 100;
+  }
+  const total = account.vault_holdings.reduce(
+    (sum, h) => sum + Number(h?.amount || 0) * Number(h?.fx_rate || 1),
+    0
+  );
+  return Math.round(total * 100) / 100;
+}
+
+export function getAccountModalBalance(account, { currency = 'PHP', context = 'default' } = {}) {
+  if (!account) {
+    return { label: '', amount: 0, currency: 'PHP', isVaultSubHolding: false, suffix: '' };
+  }
+  if (isMultiCurrencyVault(account)) {
+    const code = String(currency || 'PHP').trim().toUpperCase();
+    return {
+      label: `${account.name} (${code})`,
+      amount: getVaultHoldingAmount(account, code),
+      currency: code,
+      isVaultSubHolding: true,
+      suffix: '',
+    };
+  }
+  const accCur = String(account.currency || 'PHP').trim().toUpperCase();
+  if (account.tier === 'liability') {
+    if (context === 'spend' && Number(account.credit_limit || 0) > 0) {
+      return {
+        label: account.name,
+        amount: Math.max(0, Number(account.credit_limit) - Number(account.balance || 0)),
+        currency: accCur,
+        isVaultSubHolding: false,
+        suffix: 'avail',
+      };
+    }
+    if (context === 'repay') {
+      return {
+        label: account.name,
+        amount: Number(account.balance || 0),
+        currency: accCur,
+        isVaultSubHolding: false,
+        suffix: 'owed',
+      };
+    }
+  }
+  return {
+    label: account.name,
+    amount: Number(account.balance || 0),
+    currency: accCur,
+    isVaultSubHolding: false,
+    suffix: '',
+  };
+}
+
 export function getPhpValue(account) {
+  if (isMultiCurrencyVault(account)) {
+    return getVaultTotalPhp(account);
+  }
   return Number(account?.balance || 0) * Number(account?.fx_rate || 1);
 }
 
