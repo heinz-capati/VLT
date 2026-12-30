@@ -12,6 +12,18 @@ const VALID_VERDICTS = [
 ];
 
 const MAX_MESSAGE_LENGTH = 500;
+const MAX_HISTORY_TURNS = 10;
+const MAX_HISTORY_TEXT_LENGTH = 600;
+const MACRO_BASELINE_CATEGORIES = new Set([
+  'living & daily burn',
+  'mobility & gear',
+  'fixed / subs',
+]);
+const DEFAULT_MACRO_BASELINE_BURN = 10500; // Living (6000) + Mobility (2500) + Fixed (2000)
+
+function normalizeIncomeProfile(raw) {
+  return String(raw || '').trim().toLowerCase() === 'steady' ? 'steady' : 'irregular';
+}
 
 const AFFORDABILITY_RE =
   /\b(afford|can i buy|should i buy|compare|vs\.?|versus|budget|enough|worth it|safe to spend|left over|remaining|buffer|impact|if i spend|if i buy|installment|spaylater|debt|how much|analyze|analysis|recommend|advice|better|what if|can i)\b/i;
@@ -50,7 +62,8 @@ export function selectAssistantModel(message, history = []) {
   };
 }
 
-export function computeQuantContext(snapshot = {}) {
+export function computeQuantContext(snapshot = {}, rawIncomeProfile) {
+  const incomeProfile = normalizeIncomeProfile(rawIncomeProfile ?? snapshot?.incomeProfile);
   const rawSpendable = Array.isArray(snapshot?.spendableAccounts)
     ? snapshot.spendableAccounts
     : [];
@@ -160,8 +173,58 @@ export function computeQuantContext(snapshot = {}) {
     recentSpend30d = snapshot.recentSpend30d;
   }
 
+  const hasExplicitRegularBurn =
+    snapshot?.regularBurn !== null &&
+    snapshot?.regularBurn !== undefined &&
+    snapshot?.regularBurn !== '' &&
+    Number.isFinite(Number(snapshot.regularBurn)) &&
+    Number(snapshot.regularBurn) >= 0;
+  const regularBurn = hasExplicitRegularBurn
+    ? round2(snapshot.regularBurn)
+    : round2(recentSpend30d?.total30d ?? 0);
+
+  let macroBucketsBurn = 0;
+  if (Array.isArray(snapshot?.budgets) && snapshot.budgets.length > 0) {
+    macroBucketsBurn = round2(
+      snapshot.budgets.reduce((sum, b) => {
+        const key = String(b?.category || '').trim().toLowerCase();
+        if (!MACRO_BASELINE_CATEGORIES.has(key)) return sum;
+        const cap = Number(b?.monthlyCap ?? b?.monthly_cap ?? b?.cap ?? 0);
+        return sum + (Number.isFinite(cap) && cap > 0 ? cap : 0);
+      }, 0)
+    );
+  } else if (
+    snapshot?.macroBuckets?.total !== null &&
+    snapshot?.macroBuckets?.total !== undefined &&
+    Number.isFinite(Number(snapshot.macroBuckets.total)) &&
+    Number(snapshot.macroBuckets.total) > 0
+  ) {
+    macroBucketsBurn = round2(snapshot.macroBuckets.total);
+  }
+  if (macroBucketsBurn <= 0) {
+    macroBucketsBurn = DEFAULT_MACRO_BASELINE_BURN;
+  }
+
+  const usesLoggedRegularBurn = regularBurn >= 1000;
+  const effectiveMonthlyBurn = usesLoggedRegularBurn ? regularBurn : macroBucketsBurn;
+  const burnSource = usesLoggedRegularBurn ? 'logged_regular_burn' : 'macro_buckets_baseline';
+  const dailyBurnEstimate =
+    effectiveMonthlyBurn > 0 ? round2(effectiveMonthlyBurn / 30) : 0;
+  const runwayDays =
+    effectiveMonthlyBurn > 0
+      ? Math.max(0, Math.floor(freeBuffer / (effectiveMonthlyBurn / 30)))
+      : null;
+  const discretionaryCapRange =
+    freeBuffer > 0
+      ? {
+          minPhp: round2(freeBuffer * 0.1),
+          maxPhp: round2(freeBuffer * 0.2),
+        }
+      : { minPhp: 0, maxPhp: 0 };
+
   return {
     today: snapshot?.today || null,
+    incomeProfile,
     grossLiquidity,
     totalDebt,
     netLiquidity,
@@ -173,6 +236,13 @@ export function computeQuantContext(snapshot = {}) {
     reserveTotal,
     reserveAccounts,
     recentSpend30d,
+    regularBurn,
+    macroBucketsBurn,
+    effectiveMonthlyBurn,
+    burnSource,
+    dailyBurnEstimate,
+    runwayDays,
+    discretionaryCapRange,
   };
 }
 
@@ -224,30 +294,45 @@ const RESPONSE_SCHEMA = {
 };
 
 function buildSystemPrompt(quantContext) {
+  const incomePostureLine =
+    quantContext.incomeProfile === 'steady'
+      ? 'INCOME POSTURE (steady): Allow standard budget-cycle pacing against the next expected paycheck while keeping upcoming 14-day bills covered and reserves untouched.'
+      : 'INCOME POSTURE (irregular — DEFAULT): Prioritize cash runway (`runwayDays` based on `effectiveMonthlyBurn`) over spending down to a flat ₱5,000 floor. Protect buffer depth even when `remaining >= 5000`.';
+
   return [
     'You are V — Heinz Capati’s private quant-desk personal finance assistant.',
-    'Voice: crisp, sharp, institutional-grade desk analysis. Zero greetings, zero filler, zero emojis, zero sparkles.',
+    'Voice: crisp, sharp, terminal-clean institutional desk analysis. Zero greetings, zero filler, zero emojis, zero sparkles.',
     '',
     'PRE-COMPUTED FINANCIAL CONTEXT (PHP — AUTHORITATIVE):',
     JSON.stringify(quantContext, null, 2),
     '',
+    incomePostureLine,
+    '',
     '4-TIER AFFORDABILITY VERDICT SCALE (for purchase / affordability checks):',
     'Let remaining = freeBuffer - purchaseAmount (where freeBuffer = netLiquidity - upcomingBills14dSum).',
     '- "Comfortable": remaining > 5000 AND remaining > 0.5 * freeBuffer. Reserves untouched.',
-    '- "Tight — Doable": remaining >= 0 AND (remaining <= 5000 OR remaining <= 0.5 * freeBuffer). Covered without reserves, thin buffer.',
-    '- "Risky — Dips Into Reserves": remaining < 0 AND purchaseAmount <= grossLiquidity. Requires delaying debt payoff or touching reserves.',
-    '- "Not Affordable": purchaseAmount > grossLiquidity. Exceeds total liquid cash — state exact shortfall (purchaseAmount - grossLiquidity).',
+    '- "Tight — Doable": remaining >= 0 AND (remaining <= 5000 OR remaining <= 0.5 * freeBuffer). Covered without touching reserves, but buffer is thin.',
+    '- "Risky — Dips Into Reserves": remaining < 0 AND purchaseAmount <= grossLiquidity. Only possible by delaying debt payoff or dipping into reserves.',
+    '- "Not Affordable": purchaseAmount > grossLiquidity. Exceeds total available liquidity — state exact shortfall (purchaseAmount - grossLiquidity).',
+    '',
+    'NECESSITY VS. DISCRETIONARY WANT:',
+    '- Non-essential / discretionary wants (online shopping, Pinduoduo, hobbies, casual hangouts, drinks): recommend a conservative cap of 10%–20% of `freeBuffer` (`discretionaryCapRange`, e.g., ₱500–₱1,500 for a casual night out depending on buffer) and state the runway impact in days using `dailyBurnEstimate`.',
+    '- Necessities (car battery, repairs, essential bills): allow spending closer to the buffer while flagging "Tight — Doable" if thin.',
+    '',
+    'REGULAR VS. EVENT / ONE-OFF CLASSIFICATION RULE:',
+    '- Casual / repeatable social spend (drinks with friends, eating out, coffee, movies, casual hangouts) -> classify as Regular / Daily Burn (`category: "Living & Daily Burn"`) so lifestyle spending stays visible in the burn rate.',
+    '- Truly rare, non-repeating milestones (out-of-town trips, weddings, major repairs, big holiday purchases) -> classify as Event / One-Off (`category: "Trips & One-Offs"`) so they do not distort the baseline average.',
     '',
     'RESPONSE RULES:',
     '1. Ground every number strictly in PRE-COMPUTED FINANCIAL CONTEXT. Do NOT dip into reserveAccounts (GoSave, Physical Vault) for discretionary purchases.',
     '2. Keep `reply` strictly 2–3 sharp sentences max. Plain text with `₱` figures (no markdown tables, no bullets).',
     '3. For `intent: "analysis"` (affordability / comparison checks):',
     '   - Set `verdict` to the exact tier above, `remainingBuffer` to the exact numeric `freeBuffer - purchaseAmount` (for comparisons, use the safer/primary option), and `suggestedAccount` to the best account name from `liquidAccounts` (sorted highest-to-lowest) or `null` if Not Affordable.',
-    '   - In `reply`, explicitly include: (a) exact remaining Net Liquidity / freeBuffer after the purchase + 14-day upcoming bills, (b) which liquid account to pay from, and (c) one crisp practical note (necessity vs. discretionary when Tight/Risky, or how many days of normal spend the remaining buffer covers if `recentSpend30d.dailyBurnAvg > 0`).',
+    '   - In `reply`, explicitly include: (a) remaining Net Liquidity / `freeBuffer` after the purchase + upcoming 14-day bills, (b) which liquid account makes the most sense to pay from, and (c) the practical callout / classification advice (including runway impact in days for discretionary wants).',
     '   - Return `transactions: []`.',
-    '4. For `intent: "question"` (general balance/status/debt questions without a purchase amount):',
+    '4. For `intent: "question"` (general balance/status/debt/classification questions without a purchase amount):',
     '   - Set `verdict: null`, `remainingBuffer: null`, `suggestedAccount: null`, `transactions: []`.',
-    '   - Answer directly in 2–3 crisp sentences grounded in the exact numbers.',
+    '   - Answer directly in 2–3 crisp sentences grounded in exact context numbers and classification rules.',
     '5. For `intent: "log"` (recording spending/income/transfer, including terse shorthand like "coffee 120 gcash"): ',
     '   - Set `verdict: null`, `remainingBuffer: null`, `suggestedAccount: null`.',
     '   - Populate `transactions[]` with real account names from `liquidAccounts` / `liabilities`:',
@@ -256,7 +341,7 @@ function buildSystemPrompt(quantContext) {
     '     - `fee`: number (0 unless stated)',
     '     - `account`: source/target account name',
     '     - `toAccount`: destination account name for "move", else ""',
-    '     - `category`: for "out" use "Living & Daily Burn" | "Mobility & Gear" | "Fixed / Subs" | "Trips & One-Offs"; for "in" use "Salary / Work" | "Allowance" | "Extra"; for "move" use "Transfer".',
+    '     - `category`: for "out" use "Living & Daily Burn" (including drinks/dining/coffee/hangouts) | "Mobility & Gear" | "Fixed / Subs" | "Trips & One-Offs" (rare milestones only); for "in" use "Salary / Work" | "Allowance" | "Extra"; for "move" use "Transfer".',
     '     - `merchant`: concise title (e.g., "Coffee", "Grab Ride")',
     '     - `note`: short note or ""',
     '   - Keep `reply` to 1 crisp line confirming what is queued for review.',
@@ -289,12 +374,12 @@ function sanitizeTransactions(list) {
 }
 
 export function buildContents(message, history) {
-  const safeHistory = Array.isArray(history) ? history.slice(-10) : [];
+  const safeHistory = Array.isArray(history) ? history.slice(-MAX_HISTORY_TURNS) : [];
   const normalized = [];
 
   for (const turn of safeHistory) {
     const role = turn?.role === 'assistant' || turn?.role === 'model' ? 'model' : 'user';
-    const text = String(turn?.text || '').trim();
+    const text = String(turn?.text || '').trim().slice(0, MAX_HISTORY_TEXT_LENGTH);
     if (!text) continue;
     // Gemini requires history to start with a user turn and strictly alternate roles
     if (normalized.length === 0 && role !== 'user') continue;
@@ -469,130 +554,253 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-export default async function handler(req, res) {
-  if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
-    sendJson(res, 405, { error: 'Method not allowed. Use POST.' });
-    return;
-  }
+function getHeader(req, name) {
+  const headers = req?.headers;
+  if (!headers) return '';
+  const target = name.toLowerCase();
+  const value = headers[target] ?? headers[name];
+  if (Array.isArray(value)) return String(value[0] || '').trim();
+  return String(value || '').trim();
+}
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    sendJson(res, 503, {
-      error: 'GEMINI_API_KEY is not configured on the server. Add it in Vercel or .env.',
-    });
-    return;
-  }
-
-  let body;
-  try {
-    body = await readJsonBody(req);
-  } catch {
-    sendJson(res, 400, { error: 'Invalid JSON request body.' });
-    return;
-  }
-
-  const message = String(body?.message || '').trim();
-  const history = Array.isArray(body?.history) ? body.history : [];
-  const snapshot = body?.snapshot && typeof body.snapshot === 'object' ? body.snapshot : {};
-
-  if (!message) {
-    sendJson(res, 400, { error: 'Message is required.' });
-    return;
-  }
-
-  if (message.length > MAX_MESSAGE_LENGTH) {
-    sendJson(res, 400, {
-      error: `Message exceeds ${MAX_MESSAGE_LENGTH}-character limit.`,
-    });
-    return;
-  }
-
-  const quantContext = computeQuantContext(snapshot);
-  const routing = selectAssistantModel(message, history);
-  const payload = {
-    systemInstruction: {
-      parts: [{ text: buildSystemPrompt(quantContext) }],
-    },
-    contents: buildContents(message, history),
-    generationConfig: {
-      temperature: 0.2,
-      maxOutputTokens: 350,
-      responseMimeType: 'application/json',
-      responseSchema: RESPONSE_SCHEMA,
-    },
-  };
-
-  const { data, usedModel, error: lastError } = await executeWithFallback(
-    apiKey,
-    routing.candidates,
-    payload
+function isLoopbackHost(host) {
+  const clean = String(host || '').toLowerCase().trim();
+  return (
+    clean.startsWith('localhost') ||
+    clean.startsWith('127.0.0.1') ||
+    clean.startsWith('[::1]')
   );
+}
 
-  if (!data || lastError) {
-    sendJson(res, 502, {
-      error: lastError?.message || 'Assistant request failed.',
-    });
-    return;
+export function validateRequestOrigin(req) {
+  const secFetchSite = getHeader(req, 'sec-fetch-site').toLowerCase();
+  if (secFetchSite === 'cross-site') return false;
+
+  const origin = getHeader(req, 'origin');
+  if (!origin) return true;
+
+  let originHost;
+  try {
+    originHost = new URL(origin).host.toLowerCase();
+  } catch {
+    return false;
   }
 
-  const rawText =
-    data?.candidates?.[0]?.content?.parts?.map((p) => p?.text || '').join('').trim() || '';
+  const forwardedHost = getHeader(req, 'x-forwarded-host').split(',')[0].trim().toLowerCase();
+  const directHost = getHeader(req, 'host').toLowerCase();
+  const requestHost = forwardedHost || directHost;
 
-  let parsed = null;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    const match = /\{[\s\S]*\}/.exec(rawText);
-    if (match) {
-      try {
-        parsed = JSON.parse(match[0]);
-      } catch {
-        parsed = null;
-      }
+  if (requestHost && originHost === requestHost) return true;
+  if (requestHost && isLoopbackHost(requestHost) && isLoopbackHost(originHost)) return true;
+
+  const allowList = String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+  for (const entry of allowList) {
+    try {
+      const allowedHost = entry.includes('://') ? new URL(entry).host.toLowerCase() : entry;
+      if (allowedHost === originHost) return true;
+    } catch {
+      if (entry === originHost) return true;
     }
   }
 
-  if (!parsed || typeof parsed !== 'object') {
+  return false;
+}
+
+async function verifyRequestAuth(req) {
+  const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
+  const supabaseKey =
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+
+  if (!supabaseUrl || !supabaseKey) {
+    return { ok: true, skipped: true };
+  }
+
+  const authHeader = getHeader(req, 'authorization');
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+  if (!match || !match[1]) {
+    return { ok: false, status: 401, error: 'Authentication required.' };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
+  try {
+    const verifyRes = await fetch(`${supabaseUrl.replace(/\/$/, '')}/auth/v1/user`, {
+      method: 'GET',
+      headers: {
+        apikey: supabaseKey,
+        Authorization: `Bearer ${match[1]}`,
+      },
+      signal: controller.signal,
+    });
+    if (!verifyRes.ok) {
+      return { ok: false, status: 401, error: 'Invalid or expired session.' };
+    }
+    return { ok: true, skipped: false };
+  } catch {
+    return { ok: false, status: 503, error: 'Authentication check unavailable. Please retry.' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export default async function handler(req, res) {
+  try {
+    if (req.method !== 'POST') {
+      res.setHeader('Allow', 'POST');
+      sendJson(res, 405, { error: 'Method not allowed. Use POST.' });
+      return;
+    }
+
+    if (!validateRequestOrigin(req)) {
+      sendJson(res, 403, { error: 'Forbidden request origin.' });
+      return;
+    }
+
+    const authCheck = await verifyRequestAuth(req);
+    if (!authCheck.ok) {
+      sendJson(res, authCheck.status, { error: authCheck.error });
+      return;
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      sendJson(res, 503, {
+        error: 'Assistant service is not configured.',
+      });
+      return;
+    }
+
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch {
+      sendJson(res, 400, { error: 'Invalid JSON request body.' });
+      return;
+    }
+
+    const message = String(body?.message || '').trim();
+    const history = Array.isArray(body?.history) ? body.history : [];
+    const snapshot = body?.snapshot && typeof body.snapshot === 'object' ? body.snapshot : {};
+    const incomeProfile = body?.incomeProfile ?? snapshot?.incomeProfile;
+
+    if (!message) {
+      sendJson(res, 400, { error: 'Message is required.' });
+      return;
+    }
+
+    if (message.length > MAX_MESSAGE_LENGTH) {
+      sendJson(res, 400, {
+        error: `Message exceeds ${MAX_MESSAGE_LENGTH}-character limit.`,
+      });
+      return;
+    }
+
+    const quantContext = computeQuantContext(snapshot, incomeProfile);
+    const routing = selectAssistantModel(message, history);
+    const payload = {
+      systemInstruction: {
+        parts: [{ text: buildSystemPrompt(quantContext) }],
+      },
+      contents: buildContents(message, history),
+      generationConfig: {
+        temperature: 0.2,
+        maxOutputTokens: 350,
+        responseMimeType: 'application/json',
+        responseSchema: RESPONSE_SCHEMA,
+      },
+    };
+
+    const { data, usedModel, error: lastError } = await executeWithFallback(
+      apiKey,
+      routing.candidates,
+      payload
+    );
+
+    if (!data || lastError) {
+      console.error('[api/assistant]', {
+        route: routing.route,
+        model: usedModel,
+        status: lastError?.status ?? null,
+        isTimeout: Boolean(lastError?.isTimeout),
+      });
+      if (lastError?.isTimeout || lastError?.status === 504) {
+        sendJson(res, 504, { error: 'Assistant request timed out. Please retry.' });
+        return;
+      }
+      if (lastError?.status === 503 || lastError?.status === 429) {
+        sendJson(res, 503, { error: 'Assistant is temporarily busy. Please retry.' });
+        return;
+      }
+      sendJson(res, 502, { error: 'Assistant request failed. Please retry.' });
+      return;
+    }
+
+    const rawText =
+      data?.candidates?.[0]?.content?.parts?.map((p) => p?.text || '').join('').trim() || '';
+
+    let parsed = null;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      const match = /\{[\s\S]*\}/.exec(rawText);
+      if (match) {
+        try {
+          parsed = JSON.parse(match[0]);
+        } catch {
+          parsed = null;
+        }
+      }
+    }
+
+    if (!parsed || typeof parsed !== 'object') {
+      sendJson(res, 200, {
+        intent: 'analysis',
+        verdict: null,
+        remainingBuffer: null,
+        suggestedAccount: null,
+        reply: rawText || 'No response generated.',
+        transactions: [],
+        model: usedModel,
+      });
+      return;
+    }
+
+    const transactions = sanitizeTransactions(parsed.transactions);
+    let intent = 'analysis';
+    if (parsed.intent === 'log' || parsed.intent === 'log_transaction' || transactions.length > 0) {
+      intent = 'log';
+    } else if (parsed.intent === 'question') {
+      intent = 'question';
+    }
+
+    const verdict = VALID_VERDICTS.includes(parsed.verdict) ? parsed.verdict : null;
+    const remainingBuffer =
+      parsed.remainingBuffer !== null &&
+      parsed.remainingBuffer !== undefined &&
+      Number.isFinite(Number(parsed.remainingBuffer))
+        ? round2(parsed.remainingBuffer)
+        : null;
+    const suggestedAccount =
+      typeof parsed.suggestedAccount === 'string' && parsed.suggestedAccount.trim()
+        ? parsed.suggestedAccount.trim()
+        : null;
+
     sendJson(res, 200, {
-      intent: 'analysis',
-      verdict: null,
-      remainingBuffer: null,
-      suggestedAccount: null,
-      reply: rawText || 'No response generated.',
-      transactions: [],
+      intent,
+      verdict,
+      remainingBuffer,
+      suggestedAccount,
+      reply: String(parsed.reply || '').trim() || 'Done.',
+      transactions,
       model: usedModel,
     });
-    return;
+  } catch (err) {
+    console.error('[api/assistant] unhandled', { name: err?.name || 'Error' });
+    sendJson(res, 500, { error: 'Internal server error.' });
   }
-
-  const transactions = sanitizeTransactions(parsed.transactions);
-  let intent = 'analysis';
-  if (parsed.intent === 'log' || parsed.intent === 'log_transaction' || transactions.length > 0) {
-    intent = 'log';
-  } else if (parsed.intent === 'question') {
-    intent = 'question';
-  }
-
-  const verdict = VALID_VERDICTS.includes(parsed.verdict) ? parsed.verdict : null;
-  const remainingBuffer =
-    parsed.remainingBuffer !== null &&
-    parsed.remainingBuffer !== undefined &&
-    Number.isFinite(Number(parsed.remainingBuffer))
-      ? round2(parsed.remainingBuffer)
-      : null;
-  const suggestedAccount =
-    typeof parsed.suggestedAccount === 'string' && parsed.suggestedAccount.trim()
-      ? parsed.suggestedAccount.trim()
-      : null;
-
-  sendJson(res, 200, {
-    intent,
-    verdict,
-    remainingBuffer,
-    suggestedAccount,
-    reply: String(parsed.reply || '').trim() || 'Done.',
-    transactions,
-    model: usedModel,
-  });
 }

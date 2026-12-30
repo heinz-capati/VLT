@@ -15,9 +15,10 @@ function localAssistantApiPlugin() {
           const { default: handler } = await import('./api/assistant.js');
           await handler(req, res);
         } catch (err) {
+          console.error('[local-assistant-api]', { name: err?.name || 'Error' });
           res.statusCode = 500;
           res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ error: err?.message || 'Internal server error' }));
+          res.end(JSON.stringify({ error: 'Internal server error.' }));
         }
       });
     },

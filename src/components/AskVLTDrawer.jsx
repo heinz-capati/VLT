@@ -10,7 +10,9 @@ import {
   X,
 } from 'lucide-react';
 import BrandLogo from './BrandLogo';
+import { useAuth } from '../context/AuthContext';
 import { useFinance } from '../context/FinanceContext';
+import { supabase } from '../lib/supabase';
 import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import { IN_SOURCES, OUT_CATEGORIES } from '../lib/seedData';
 import {
@@ -392,7 +394,16 @@ function TransactionConfirmCard({ draft, accounts, onChange, onConfirm, onDismis
 }
 
 export default function AskVLTDrawer({ open, onClose }) {
-  const { accounts, transactions, metrics, recurringRules, addTransaction } = useFinance();
+  const { session } = useAuth();
+  const {
+    accounts,
+    transactions,
+    budgets,
+    monthlyBurn,
+    metrics,
+    recurringRules,
+    addTransaction,
+  } = useFinance();
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -533,8 +544,13 @@ export default function AskVLTDrawer({ open, onClose }) {
       recurringBills,
       unpaidRecurring,
       recentTransactions30d,
+      regularBurn: Math.round((monthlyBurn?.operatingBurn || 0) * 100) / 100,
+      budgets: budgets.map((b) => ({
+        category: b.category,
+        monthlyCap: Number(b.monthly_cap || 0),
+      })),
     };
-  }, [accounts, transactions, metrics, recurringRules]);
+  }, [accounts, transactions, budgets, monthlyBurn, metrics, recurringRules]);
 
   if (!open) return null;
 
@@ -576,13 +592,25 @@ export default function AskVLTDrawer({ open, onClose }) {
     }, 15000);
 
     try {
+      let accessToken = session?.access_token || '';
+      if (!accessToken && supabase) {
+        const { data: sessionData } = await supabase.auth.getSession();
+        accessToken = sessionData?.session?.access_token || '';
+      }
+
+      const headers = { 'Content-Type': 'application/json' };
+      if (accessToken) {
+        headers.Authorization = `Bearer ${accessToken}`;
+      }
+
       const response = await fetch('/api/assistant', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         signal: controller.signal,
         body: JSON.stringify({
           message: text,
           history: historyPayload,
+          incomeProfile: 'irregular',
           snapshot,
         }),
       });
@@ -867,8 +895,9 @@ export default function AskVLTDrawer({ open, onClose }) {
                   <button
                     key={prompt}
                     type="button"
+                    disabled={sending}
                     onClick={() => sendMessage(prompt)}
-                    className="flex w-full items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#111113] px-3.5 py-2.5 text-left text-xs font-medium text-zinc-200 outline-none transition-colors hover:border-white/20 hover:text-white focus-visible:ring-2 focus-visible:ring-obs-accent"
+                    className="flex w-full items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#111113] px-3.5 py-2.5 text-left text-xs font-medium text-zinc-200 outline-none transition-colors hover:border-white/20 hover:text-white focus-visible:ring-2 focus-visible:ring-obs-accent disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <span className="truncate">{prompt}</span>
                     <ArrowUp className="h-3.5 w-3.5 shrink-0 rotate-45 text-zinc-500" strokeWidth={2} />
