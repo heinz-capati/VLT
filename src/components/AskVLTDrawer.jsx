@@ -533,12 +533,37 @@ export default function AskVLTDrawer({ open, onClose }) {
   const scrollEndRef = useRef(null);
   const inputRef = useRef(null);
   const recognitionRef = useRef(null);
+  const isListeningRef = useRef(false);
+  const voiceTranscriptRef = useRef('');
+  const sendMessageRef = useRef(null);
   const inFlightControllerRef = useRef(null);
+
+  const cleanupRecognition = ({ abort = true } = {}) => {
+    const active = recognitionRef.current;
+    recognitionRef.current = null;
+    if (active) {
+      active.onstart = null;
+      active.onresult = null;
+      active.onerror = null;
+      active.onend = null;
+      if (abort) {
+        try {
+          active.abort();
+        } catch {
+          // ignore abort errors
+        }
+      }
+    }
+    voiceTranscriptRef.current = '';
+    isListeningRef.current = false;
+    setListening(false);
+  };
 
   useBodyScrollLock(open);
 
   useEffect(() => {
     return () => {
+      cleanupRecognition({ abort: true });
       if (inFlightControllerRef.current) {
         inFlightControllerRef.current.abort();
         inFlightControllerRef.current = null;
@@ -552,16 +577,8 @@ export default function AskVLTDrawer({ open, onClose }) {
         inFlightControllerRef.current.abort();
         inFlightControllerRef.current = null;
       }
-      if (recognitionRef.current) {
-        try {
-          recognitionRef.current.stop();
-        } catch {
-          // ignore stop errors
-        }
-        recognitionRef.current = null;
-      }
+      cleanupRecognition({ abort: true });
       setSending(false);
-      setListening(false);
       setVoiceNote('');
       return undefined;
     }
@@ -678,15 +695,7 @@ export default function AskVLTDrawer({ open, onClose }) {
     const text = String(rawText ?? input).trim();
     if (!text || sending) return;
 
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch {
-        // ignore stop errors
-      }
-      recognitionRef.current = null;
-      setListening(false);
-    }
+    cleanupRecognition({ abort: true });
 
     const historyPayload = messages
       .filter((m) => (m.role === 'user' || m.role === 'assistant') && !m.isError)
@@ -821,6 +830,8 @@ export default function AskVLTDrawer({ open, onClose }) {
     }
   }
 
+  sendMessageRef.current = sendMessage;
+
   function updateDraft(msgId, draftId, patch) {
     setMessages((curr) =>
       curr.map((msg) => {
@@ -886,15 +897,17 @@ export default function AskVLTDrawer({ open, onClose }) {
 
   function toggleVoice() {
     setVoiceNote('');
-    if (listening && recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch {
-        // ignore stop errors
+    if (isListeningRef.current) {
+      const captured = voiceTranscriptRef.current.trim();
+      cleanupRecognition({ abort: true });
+      setVoiceNote('');
+      if (captured) {
+        sendMessageRef.current?.(captured);
       }
-      setListening(false);
       return;
     }
+
+    if (sending) return;
 
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) {
@@ -902,39 +915,65 @@ export default function AskVLTDrawer({ open, onClose }) {
       return;
     }
 
+    // Always abort/clear any lingering session and instantiate a fresh instance per turn
+    cleanupRecognition({ abort: true });
+
     try {
       const recognition = new SpeechRec();
       recognition.lang = 'en-PH';
       recognition.interimResults = true;
       recognition.continuous = false;
+      recognition.maxAlternatives = 1;
 
       const baseText = input.trim();
+      recognitionRef.current = recognition;
+
       recognition.onstart = () => {
+        if (recognitionRef.current !== recognition) return;
+        isListeningRef.current = true;
         setListening(true);
         setVoiceNote('Listening…');
       };
+
       recognition.onresult = (event) => {
+        if (recognitionRef.current !== recognition) return;
         let transcript = '';
         for (let i = 0; i < event.results.length; i += 1) {
           transcript += event.results[i][0]?.transcript || '';
         }
         const combined = [baseText, transcript.trim()].filter(Boolean).join(' ');
+        voiceTranscriptRef.current = combined;
         setInput(combined);
       };
-      recognition.onerror = () => {
-        setListening(false);
-        setVoiceNote('Voice input unavailable.');
-      };
-      recognition.onend = () => {
-        setListening(false);
-        setVoiceNote('');
-        recognitionRef.current = null;
+
+      recognition.onerror = (event) => {
+        if (recognitionRef.current !== recognition) return;
+        const code = event?.error;
+        cleanupRecognition({ abort: false });
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          setVoiceNote('Microphone permission denied.');
+        } else if (code === 'no-speech') {
+          setVoiceNote('No speech detected. Tap mic to retry.');
+        } else if (code === 'aborted') {
+          setVoiceNote('');
+        } else {
+          setVoiceNote('Voice input unavailable.');
+        }
       };
 
-      recognitionRef.current = recognition;
+      recognition.onend = () => {
+        if (recognitionRef.current !== recognition) return;
+        const finalTranscript = voiceTranscriptRef.current.trim();
+        cleanupRecognition({ abort: false });
+        setVoiceNote('');
+        if (finalTranscript) {
+          sendMessageRef.current?.(finalTranscript);
+        }
+      };
+
       recognition.start();
     } catch {
-      setListening(false);
+      cleanupRecognition({ abort: true });
       setVoiceNote('Could not start microphone.');
     }
   }
@@ -1171,9 +1210,10 @@ export default function AskVLTDrawer({ open, onClose }) {
             <button
               type="button"
               onClick={toggleVoice}
+              disabled={sending}
               aria-label={listening ? 'Stop voice input' : 'Start voice input'}
               aria-pressed={listening}
-              className={`inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border outline-none transition-colors focus-visible:ring-2 focus-visible:ring-obs-accent ${
+              className={`inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border outline-none transition-colors focus-visible:ring-2 focus-visible:ring-obs-accent disabled:cursor-not-allowed disabled:opacity-40 ${
                 listening
                   ? 'animate-pulse border-rose-500/50 bg-rose-500/15 text-obs-loss'
                   : 'border-white/10 bg-[#111113] text-zinc-300 hover:border-white/25 hover:text-white'

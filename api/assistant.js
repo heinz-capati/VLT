@@ -648,6 +648,34 @@ async function verifyRequestAuth(req) {
   }
 }
 
+export function parseAssistantJson(rawText) {
+  const original = String(rawText || '').trim();
+  const cleanedText = original
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  if (!cleanedText) {
+    return { parsed: null, cleanedText: '' };
+  }
+
+  try {
+    const parsed = JSON.parse(cleanedText);
+    return { parsed, cleanedText };
+  } catch {
+    const match = /\{[\s\S]*\}/.exec(cleanedText);
+    if (match) {
+      try {
+        const parsed = JSON.parse(match[0]);
+        return { parsed, cleanedText };
+      } catch {
+        // fall through to raw text fallback
+      }
+    }
+    return { parsed: null, cleanedText };
+  }
+}
+
 export default async function handler(req, res) {
   try {
     if (req.method !== 'POST') {
@@ -709,7 +737,7 @@ export default async function handler(req, res) {
       contents: buildContents(message, history),
       generationConfig: {
         temperature: 0.2,
-        maxOutputTokens: 350,
+        maxOutputTokens: 800,
         responseMimeType: 'application/json',
         responseSchema: RESPONSE_SCHEMA,
       },
@@ -740,30 +768,26 @@ export default async function handler(req, res) {
       return;
     }
 
+    const candidate = data?.candidates?.[0] ?? null;
+    const finishReason = candidate?.finishReason || null;
     const rawText =
-      data?.candidates?.[0]?.content?.parts?.map((p) => p?.text || '').join('').trim() || '';
+      candidate?.content?.parts?.map((p) => p?.text || '').join('').trim() || '';
 
-    let parsed = null;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      const match = /\{[\s\S]*\}/.exec(rawText);
-      if (match) {
-        try {
-          parsed = JSON.parse(match[0]);
-        } catch {
-          parsed = null;
-        }
-      }
-    }
+    const { parsed, cleanedText } = parseAssistantJson(rawText);
 
     if (!parsed || typeof parsed !== 'object') {
+      console.warn('[api/assistant] JSON parse fallback', {
+        model: usedModel,
+        finishReason,
+        rawLength: rawText.length,
+        rawOutput: rawText.slice(0, 1200),
+      });
       sendJson(res, 200, {
         intent: 'analysis',
         verdict: null,
         remainingBuffer: null,
         suggestedAccount: null,
-        reply: rawText || 'No response generated.',
+        reply: cleanedText || 'No response generated.',
         transactions: [],
         model: usedModel,
       });
@@ -795,7 +819,7 @@ export default async function handler(req, res) {
       verdict,
       remainingBuffer,
       suggestedAccount,
-      reply: String(parsed.reply || '').trim() || 'Done.',
+      reply: String(parsed.reply || '').trim() || cleanedText || 'Done.',
       transactions,
       model: usedModel,
     });
