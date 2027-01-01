@@ -61,7 +61,16 @@ export default function BudgetView() {
         <span className="num font-mono font-medium text-amber-400">
           {formatTickerPHP(safeToSpend.upcomingFixed)}
         </span>{' '}
-        upcoming subs
+        upcoming
+        {safeToSpend.runwayDays !== null && (
+          <>
+            {' '}
+            ·{' '}
+            <span className="num font-mono font-medium text-zinc-300">
+              ~{safeToSpend.runwayDays}d runway
+            </span>
+          </>
+        )}
       </p>
 
       <div className="mt-5 grid grid-cols-3 divide-x divide-obs-line border-t border-obs-line pt-4">

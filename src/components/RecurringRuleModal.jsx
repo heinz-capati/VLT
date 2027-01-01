@@ -4,8 +4,27 @@ import AccountChipPicker from './AccountChipPicker';
 import BrandLogo from './BrandLogo';
 import { useFinance } from '../context/FinanceContext';
 import { useBodyScrollLock } from '../lib/useBodyScrollLock';
-import { getNextDueInfo } from '../lib/format';
+import {
+  getCurrentYearMonth,
+  getLocalDateString,
+  getNextDueInfo,
+} from '../lib/format';
 import { OUT_CATEGORIES } from '../lib/seedData';
+
+const FREQUENCY_OPTIONS = [
+  { id: 'monthly', label: 'Monthly' },
+  { id: 'weekly', label: 'Weekly' },
+  { id: 'custom', label: 'Custom' },
+];
+
+function formatFrequencyLabel(rule) {
+  if (rule?.frequency === 'weekly') return 'Weekly';
+  if (rule?.frequency === 'custom') {
+    const days = Math.max(1, Number(rule.interval_days) || 30);
+    return `Every ${days}d`;
+  }
+  return 'Monthly';
+}
 
 function RecurringForm({
   rule,
@@ -17,25 +36,59 @@ function RecurringForm({
   onClose,
 }) {
   const isEdit = Boolean(rule);
+  const dueInfo = isEdit ? getNextDueInfo(rule) : null;
+
   const [name, setName] = useState(rule?.name ?? '');
   const [amount, setAmount] = useState(rule ? String(rule.amount) : '');
   const [accountId, setAccountId] = useState(
     rule?.account_id ?? accounts.find((a) => a.tier !== 'liability')?.id ?? accounts[0]?.id ?? ''
   );
   const [category, setCategory] = useState(rule?.category ?? 'Fixed / Subs');
-  const [dueDay, setDueDay] = useState(String(rule?.due_day ?? 1));
+  const [frequency, setFrequency] = useState(
+    rule?.frequency === 'weekly' || rule?.frequency === 'custom'
+      ? rule.frequency
+      : 'monthly'
+  );
+  const [intervalDays, setIntervalDays] = useState(String(rule?.interval_days ?? 14));
+  const [nextDueDate, setNextDueDate] = useState(
+    dueInfo?.isoDate ?? getLocalDateString()
+  );
+  const [active, setActive] = useState(rule ? rule.active !== false : true);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   async function handleSubmit(event) {
     event.preventDefault();
     if (!name.trim() || !accountId) return;
+
+    const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(nextDueDate)
+      ? nextDueDate
+      : getLocalDateString();
+    const parsedDay = Math.min(31, Math.max(1, Number(cleanDate.slice(8, 10)) || 1));
+    const currentYM = getCurrentYearMonth();
+    const selectedYM = cleanDate.slice(0, 7);
+
     const payload = {
       name: name.trim(),
       amount: Math.max(0, Number(amount) || 0),
       account_id: accountId,
       category,
-      due_day: Math.min(31, Math.max(1, Number(dueDay) || 1)),
+      due_day: parsedDay,
+      frequency,
+      interval_days:
+        frequency === 'weekly'
+          ? 7
+          : frequency === 'custom'
+            ? Math.max(1, Number(intervalDays) || 30)
+            : 30,
+      next_due_date: frequency === 'monthly' ? null : cleanDate,
+      active,
     };
+
+    if (frequency === 'monthly') {
+      // Align last_paid_month so Next Due Date reflects the picked month immediately
+      payload.last_paid_month = selectedYM > currentYM ? currentYM : null;
+    }
+
     if (isEdit) {
       await onUpdate(rule.id, payload);
     } else {
@@ -50,7 +103,6 @@ function RecurringForm({
   }
 
   const assignedAccount = accounts.find((a) => a.id === rule?.account_id) ?? null;
-  const dueInfo = isEdit ? getNextDueInfo(rule) : null;
 
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
@@ -72,19 +124,23 @@ function RecurringForm({
             </span>
           </div>
           <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
-            <span className="text-obs-muted">Category</span>
-            <span className="font-semibold text-obs-ink">{rule.category}</span>
+            <span className="text-obs-muted">Cadence</span>
+            <span className="font-semibold text-obs-ink">
+              {formatFrequencyLabel(rule)} · {rule.active ? 'Active' : 'Paused'}
+            </span>
           </div>
           <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
             <span className="text-obs-muted">Next Due</span>
-            <span className="num font-semibold text-obs-ink">{dueInfo.subtitleDate}</span>
+            <span className="num font-semibold text-obs-ink">
+              {rule.active ? dueInfo.subtitleDate : 'Paused'}
+            </span>
           </div>
         </div>
       )}
 
       <div>
         <label htmlFor="rec-name" className="micro mb-1.5 block text-obs-muted">
-          Subscription / Bill Name
+          Name / Description
         </label>
         <input
           id="rec-name"
@@ -117,19 +173,17 @@ function RecurringForm({
           />
         </div>
         <div>
-          <label htmlFor="rec-day" className="micro mb-1.5 block text-obs-muted">
-            Due Day (1–31)
+          <label htmlFor="rec-next-date" className="micro mb-1.5 block text-obs-muted">
+            Next Due Date
           </label>
           <input
-            id="rec-day"
-            name="due_day"
-            type="number"
-            min="1"
-            max="31"
+            id="rec-next-date"
+            name="next_due_date"
+            type="date"
             required
-            value={dueDay}
-            onChange={(e) => setDueDay(e.target.value)}
-            className="num h-11 w-full rounded-xl border border-obs-line-strong bg-obs-bg px-3.5 text-base text-obs-ink outline-none focus:border-white/40"
+            value={nextDueDate}
+            onChange={(e) => setNextDueDate(e.target.value)}
+            className="num h-11 w-full rounded-xl border border-obs-line-strong bg-obs-bg px-3 text-base text-obs-ink [color-scheme:dark] outline-none focus:border-white/40"
           />
         </div>
       </div>
@@ -142,18 +196,65 @@ function RecurringForm({
       />
 
       <div>
+        <span className="micro mb-1.5 block text-obs-muted">Frequency</span>
+        <div
+          role="radiogroup"
+          aria-label="Recurrence frequency"
+          className="grid grid-cols-3 gap-1 rounded-xl border border-obs-line-strong bg-obs-bg p-1"
+        >
+          {FREQUENCY_OPTIONS.map((opt) => {
+            const isSelected = frequency === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={isSelected}
+                onClick={() => setFrequency(opt.id)}
+                className={`h-9 rounded-lg text-xs font-semibold outline-none transition-colors focus-visible:ring-2 focus-visible:ring-obs-accent ${
+                  isSelected
+                    ? 'bg-white text-[#070709]'
+                    : 'text-obs-muted hover:text-obs-ink'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+        {frequency === 'custom' && (
+          <div className="mt-2">
+            <label htmlFor="rec-interval" className="micro mb-1 block text-obs-muted">
+              Every (Days)
+            </label>
+            <input
+              id="rec-interval"
+              name="interval_days"
+              type="number"
+              min="1"
+              max="365"
+              required
+              value={intervalDays}
+              onChange={(e) => setIntervalDays(e.target.value)}
+              className="num h-11 w-full rounded-xl border border-obs-line-strong bg-obs-bg px-3.5 text-base text-obs-ink outline-none focus:border-white/40"
+            />
+          </div>
+        )}
+      </div>
+
+      <div>
         <span className="micro mb-1.5 block text-obs-muted">Category</span>
         <div className="flex flex-wrap gap-1.5">
           {OUT_CATEGORIES.map((cat) => {
-            const active = category === cat;
+            const isSelected = category === cat;
             return (
               <button
                 key={cat}
                 type="button"
-                aria-pressed={active}
+                aria-pressed={isSelected}
                 onClick={() => setCategory(cat)}
                 className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold outline-none transition-colors focus-visible:ring-2 focus-visible:ring-obs-accent ${
-                  active
+                  isSelected
                     ? 'border-white/30 bg-white/12 text-white'
                     : 'border-obs-line-strong bg-obs-bg text-obs-muted hover:text-obs-ink'
                 }`}
@@ -165,6 +266,43 @@ function RecurringForm({
         </div>
       </div>
 
+      <div>
+        <span className="micro mb-1.5 block text-obs-muted">Status</span>
+        <div
+          role="radiogroup"
+          aria-label="Rule status"
+          className="grid grid-cols-2 gap-1 rounded-xl border border-obs-line-strong bg-obs-bg p-1"
+        >
+          {[
+            { id: true, label: 'Active' },
+            { id: false, label: 'Paused' },
+          ].map((opt) => {
+            const isSelected = active === opt.id;
+            return (
+              <button
+                key={opt.label}
+                type="button"
+                role="radio"
+                aria-checked={isSelected}
+                onClick={() => setActive(opt.id)}
+                className={`h-9 rounded-lg text-xs font-semibold outline-none transition-colors focus-visible:ring-2 focus-visible:ring-obs-accent ${
+                  isSelected
+                    ? 'bg-white text-[#070709]'
+                    : 'text-obs-muted hover:text-obs-ink'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+        {!active && (
+          <p className="mt-1.5 text-[11px] font-medium text-obs-muted">
+            Excluded from upcoming totals &amp; alerts while paused
+          </p>
+        )}
+      </div>
+
       <button
         type="submit"
         className="h-12 w-full rounded-xl bg-obs-accent text-sm font-bold text-obs-accent-fg outline-none transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-obs-accent"
@@ -172,7 +310,7 @@ function RecurringForm({
         {isEdit ? 'Save Rule' : 'Add Recurring Rule'}
       </button>
 
-      {isEdit && dueInfo && (
+      {isEdit && dueInfo && rule.active && (
         dueInfo.isPaidThisMonth ? (
           <p className="text-center text-[11px] font-medium text-obs-muted">
             Already marked paid for this month · advances next cycle
@@ -198,7 +336,7 @@ function RecurringForm({
             <button
               type="button"
               onClick={() => setConfirmDelete(true)}
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-obs-line bg-obs-bg py-2.5 text-xs font-medium text-obs-muted outline-none hover:text-obs-ink focus-visible:ring-2 focus-visible:ring-obs-accent"
+              className="flex w-full items-center justify-center gap-2 rounded-xl border border-obs-line bg-obs-bg py-2.5 text-xs font-semibold text-obs-loss outline-none transition-colors hover:border-obs-loss/60 focus-visible:ring-2 focus-visible:ring-obs-accent"
             >
               <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>Delete Rule</span>

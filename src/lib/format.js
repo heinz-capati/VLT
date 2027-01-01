@@ -262,12 +262,34 @@ function buildClampedDate(year, month, dueDay) {
 export function getNextDueInfo(rule, today = new Date()) {
   const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
   const currentYM = getCurrentYearMonth(todayStart);
-  const dueDay = Math.min(31, Math.max(1, Number(rule?.due_day) || 1));
-  const isPaidThisMonth = Boolean(rule?.last_paid_month && rule.last_paid_month >= currentYM);
+  const frequency =
+    rule?.frequency === 'weekly' || rule?.frequency === 'custom'
+      ? rule.frequency
+      : 'monthly';
 
-  const nextDate = isPaidThisMonth
-    ? buildClampedDate(todayStart.getFullYear(), todayStart.getMonth() + 1, dueDay)
-    : buildClampedDate(todayStart.getFullYear(), todayStart.getMonth(), dueDay);
+  let nextDate;
+  let isPaidThisMonth = false;
+
+  const customMatch =
+    (frequency === 'weekly' || frequency === 'custom') && rule?.next_due_date
+      ? /^(\d{4})-(\d{2})-(\d{2})/.exec(String(rule.next_due_date))
+      : null;
+
+  if (customMatch) {
+    nextDate = new Date(
+      Number(customMatch[1]),
+      Number(customMatch[2]) - 1,
+      Number(customMatch[3])
+    );
+    isPaidThisMonth = false;
+  } else {
+    const dueDay = Math.min(31, Math.max(1, Number(rule?.due_day) || 1));
+    isPaidThisMonth = Boolean(rule?.last_paid_month && rule.last_paid_month >= currentYM);
+
+    nextDate = isPaidThisMonth
+      ? buildClampedDate(todayStart.getFullYear(), todayStart.getMonth() + 1, dueDay)
+      : buildClampedDate(todayStart.getFullYear(), todayStart.getMonth(), dueDay);
+  }
 
   const daysUntil = Math.round((nextDate.getTime() - todayStart.getTime()) / 86400000);
 
@@ -292,6 +314,7 @@ export function getNextDueInfo(rule, today = new Date()) {
     isoDate: getLocalDateString(nextDate),
     daysUntil,
     status,
+    frequency,
     isPaidThisMonth,
     dateLabel,
     relativeLabel,

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Plus } from 'lucide-react';
+import { Check, ChevronDown, Pencil, Plus } from 'lucide-react';
 import RecurringRuleModal from './RecurringRuleModal';
 import BrandLogo from './BrandLogo';
 import { useFinance } from '../context/FinanceContext';
@@ -11,7 +11,12 @@ export default function RecurringSection() {
   const { enrichedRules, dueSoonCount, dueSoonTotal, pendingCount, pendingTotal } = useMemo(() => {
     const items = recurringRules
       .map((rule) => ({ rule, due: getNextDueInfo(rule) }))
-      .sort((a, b) => a.due.nextDate.getTime() - b.due.nextDate.getTime());
+      .sort((a, b) => {
+        if (Boolean(a.rule.active) !== Boolean(b.rule.active)) {
+          return a.rule.active ? -1 : 1;
+        }
+        return a.due.nextDate.getTime() - b.due.nextDate.getTime();
+      });
 
     let soonCount = 0;
     let soonTotal = 0;
@@ -19,7 +24,7 @@ export default function RecurringSection() {
     let pendTotal = 0;
 
     for (const { rule, due } of items) {
-      if (due.isPaidThisMonth) continue;
+      if (!rule.active || due.isPaidThisMonth) continue;
       const amt = Number(rule.amount || 0);
       pendCount += 1;
       pendTotal += amt;
@@ -113,7 +118,8 @@ export default function RecurringSection() {
               </li>
             ) : (
               enrichedRules.map(({ rule, due }) => {
-                const dateTone = due.isPaidThisMonth
+                const isPaused = !rule.active;
+                const dateTone = isPaused || due.isPaidThisMonth
                   ? 'text-porc-muted'
                   : due.status === 'overdue'
                     ? 'text-loss'
@@ -124,7 +130,9 @@ export default function RecurringSection() {
                 return (
                   <li
                     key={rule.id}
-                    className="flex items-center gap-3 px-4 py-3"
+                    className={`flex items-center gap-2 px-4 py-3 ${
+                      isPaused ? 'opacity-65' : ''
+                    }`}
                   >
                     <button
                       type="button"
@@ -144,12 +152,27 @@ export default function RecurringSection() {
                           <span className="font-semibold text-porc-ink">
                             {formatTickerPHP(rule.amount)}
                           </span>{' '}
-                          <span className={dateTone}>· {due.subtitleDate}</span>
+                          <span className={dateTone}>
+                            · {isPaused ? 'Paused' : due.subtitleDate}
+                          </span>
                         </span>
                       </span>
                     </button>
 
-                    {due.isPaidThisMonth ? (
+                    <button
+                      type="button"
+                      onClick={() => openEdit(rule)}
+                      aria-label={`Edit ${rule.name}`}
+                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-porc-line bg-porc-inset text-porc-muted outline-none transition-colors hover:border-porc-accent/50 hover:text-porc-ink focus-visible:ring-2 focus-visible:ring-porc-accent"
+                    >
+                      <Pencil className="h-3.5 w-3.5" strokeWidth={1.85} />
+                    </button>
+
+                    {isPaused ? (
+                      <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-lg border border-porc-line bg-porc-inset px-2.5 py-1.5 text-[11px] font-semibold text-porc-muted">
+                        Paused
+                      </span>
+                    ) : due.isPaidThisMonth ? (
                       <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-gain/12 px-3 py-1.5 text-[12px] font-semibold text-gain">
                         <Check className="h-3.5 w-3.5" strokeWidth={2.25} />
                         <span>Paid</span>

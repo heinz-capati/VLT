@@ -25,7 +25,7 @@ function SimulatorBody() {
   const overLimit = hasLimit && newDebt > creditLimit;
 
   const newCushion = safeToSpend.cushion - purchase;
-  const newDaily = newCushion / safeToSpend.daysLeft;
+  const newDaily = newCushion / 30;
 
   let verdict = {
     label: 'Within safe buffer',

@@ -30,6 +30,57 @@ const BUDGETS_KEY = 'vlt-preview-budgets-v1';
 const CREDIT_LIMIT_MIGRATION_KEY = 'vlt-migrated-credit-limit-v1';
 const VAULT_MIGRATION_KEY = 'vlt-migrated-vault-v1';
 const VAULT_PHP_DEDUP_KEY = 'vlt-migrated-vault-php-dedup-v1';
+const RECURRING_META_KEY = 'vlt-recurring-meta-v1';
+const MACRO_BASELINE_CATEGORIES = new Set([
+  'Living & Daily Burn',
+  'Mobility & Gear',
+  'Fixed / Subs',
+]);
+const DEFAULT_MACRO_BASELINE_BURN = 10500;
+
+function readRecurringMeta() {
+  try {
+    const raw = localStorage.getItem(RECURRING_META_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeRecurringMetaEntry(id, rule) {
+  if (!id) return;
+  const meta = readRecurringMeta();
+  meta[id] = {
+    frequency:
+      rule.frequency === 'weekly' || rule.frequency === 'custom'
+        ? rule.frequency
+        : 'monthly',
+    interval_days: Math.max(1, Number(rule.interval_days ?? 30) || 30),
+    next_due_date: rule.next_due_date || null,
+  };
+  persistKey(RECURRING_META_KEY, meta);
+}
+
+function deleteRecurringMetaEntry(id) {
+  if (!id) return;
+  const meta = readRecurringMeta();
+  if (!(id in meta)) return;
+  delete meta[id];
+  persistKey(RECURRING_META_KEY, meta);
+}
+
+function applyRecurringMeta(rule, metaMap) {
+  const m = metaMap?.[rule.id];
+  if (!m) return rule;
+  return normalizeRecurring({
+    ...rule,
+    frequency: m.frequency ?? rule.frequency,
+    interval_days: m.interval_days ?? rule.interval_days,
+    next_due_date: m.next_due_date ?? rule.next_due_date,
+  });
+}
 
 const FinanceContext = createContext(null);
 
@@ -109,6 +160,10 @@ function normalizeTransaction(raw) {
 }
 
 function normalizeRecurring(raw) {
+  const frequency =
+    raw.frequency === 'weekly' || raw.frequency === 'custom'
+      ? raw.frequency
+      : 'monthly';
   return {
     id: raw.id,
     name: raw.name || '',
@@ -116,6 +171,17 @@ function normalizeRecurring(raw) {
     account_id: raw.account_id || null,
     category: raw.category || 'Fixed / Subs',
     due_day: Math.min(31, Math.max(1, Number(raw.due_day ?? 1) || 1)),
+    frequency,
+    interval_days:
+      frequency === 'weekly'
+        ? 7
+        : Math.max(1, Number(raw.interval_days ?? 30) || 30),
+    next_due_date:
+      frequency === 'monthly'
+        ? null
+        : raw.next_due_date
+          ? String(raw.next_due_date).slice(0, 10)
+          : null,
     last_paid_month: raw.last_paid_month || null,
     active: raw.active !== false,
     created_at: raw.created_at || new Date().toISOString(),
@@ -778,7 +844,6 @@ export function FinanceProvider({ children }) {
           supabase
             .from('recurring_rules')
             .select('*')
-            .eq('is_active', true)
             .order('due_day', { ascending: true }),
           supabase.from('budgets').select('*'),
         ]);
@@ -865,10 +930,13 @@ export function FinanceProvider({ children }) {
           (txRes.data ?? []).map((row) => fromDbTransaction(row, accountsById))
         );
 
+        const metaMap = readRecurringMeta();
         setAccounts(remoteAccounts);
         setSnapshots(createSeedSnapshots(computeMetrics(remoteAccounts)));
         setTransactions(remoteTransactions);
-        setRecurringRules((recRes.data ?? []).map(fromDbRecurring));
+        setRecurringRules(
+          (recRes.data ?? []).map((row) => applyRecurringMeta(fromDbRecurring(row), metaMap))
+        );
         setBudgets(ensureBucketRows(budRes.data ?? [], currentMonth));
         setLoading(false);
         return;
@@ -877,10 +945,11 @@ export function FinanceProvider({ children }) {
       if (previewMode) {
         const preview = loadPreviewData();
         if (!active) return;
+        const metaMap = readRecurringMeta();
         setAccounts(preview.accounts.filter((a) => !a.archived));
         setSnapshots(preview.snapshots);
         setTransactions(preview.transactions);
-        setRecurringRules(preview.recurringRules.filter((r) => r.active));
+        setRecurringRules(preview.recurringRules.map((r) => applyRecurringMeta(r, metaMap)));
         setBudgets(preview.budgets);
         setLoading(false);
         return;
@@ -1021,16 +1090,40 @@ export function FinanceProvider({ children }) {
     };
   }, [transactions, currentMonth]);
 
-  // Phase 4: Safe to Spend Today daily anchor
+  // Phase 4 (hardened): Rolling 30-day Safe to Spend + Runway anchor
   const safeToSpend = useMemo(() => {
     const freeLiquid = metrics.liquidity;
     const upcomingFixed = recurringRules
-      .filter((r) => r.active && r.last_paid_month !== currentMonth)
+      .filter((r) => {
+        if (!r.active) return false;
+        const info = getNextDueInfo(r);
+        if (info.isPaidThisMonth) return false;
+        if (r.frequency === 'weekly' || r.frequency === 'custom') {
+          return info.daysUntil <= 30;
+        }
+        return true;
+      })
       .reduce((sum, r) => sum + Number(r.amount || 0), 0);
     const unpaidLiabilities = metrics.liabilities;
     const daysLeft = getRemainingDaysInMonth();
     const cushion = freeLiquid - upcomingFixed - unpaidLiabilities;
-    const daily = cushion / daysLeft;
+
+    const macroBucketsBaseline = budgets.reduce((sum, b) => {
+      if (!MACRO_BASELINE_CATEGORIES.has(b.category)) return sum;
+      return sum + Math.max(0, Number(b.monthly_cap || 0));
+    }, 0);
+    const effectiveMonthlyBurn =
+      monthlyBurn.operatingBurn >= 1000
+        ? monthlyBurn.operatingBurn
+        : macroBucketsBaseline > 0
+          ? macroBucketsBaseline
+          : DEFAULT_MACRO_BASELINE_BURN;
+
+    const rollingDailyAllowance = cushion / 30;
+    const runwayDays =
+      effectiveMonthlyBurn > 0
+        ? Math.max(0, Math.floor(cushion / (effectiveMonthlyBurn / 30)))
+        : null;
 
     return {
       freeLiquid,
@@ -1038,9 +1131,18 @@ export function FinanceProvider({ children }) {
       unpaidLiabilities,
       daysLeft,
       cushion,
-      daily,
+      daily: rollingDailyAllowance,
+      rollingDailyAllowance,
+      effectiveMonthlyBurn,
+      runwayDays,
     };
-  }, [metrics.liquidity, metrics.liabilities, recurringRules, currentMonth]);
+  }, [
+    metrics.liquidity,
+    metrics.liabilities,
+    recurringRules,
+    budgets,
+    monthlyBurn.operatingBurn,
+  ]);
 
   const quickRepeatSuggestions = useMemo(
     () => ({
@@ -1578,8 +1680,11 @@ export function FinanceProvider({ children }) {
         account_id: input.account_id || accounts[0]?.id || null,
         category: input.category || 'Fixed / Subs',
         due_day: input.due_day || 1,
-        last_paid_month: null,
-        active: true,
+        frequency: input.frequency || 'monthly',
+        interval_days: input.interval_days ?? 30,
+        next_due_date: input.next_due_date || null,
+        last_paid_month: input.last_paid_month || null,
+        active: input.active !== false,
         created_at: new Date().toISOString(),
       });
 
@@ -1596,7 +1701,8 @@ export function FinanceProvider({ children }) {
             account_id: draft.account_id,
             category: draft.category,
             due_day: draft.due_day,
-            is_active: true,
+            last_paid_month: draft.last_paid_month,
+            is_active: draft.active,
           })
           .select('*')
           .single();
@@ -1605,13 +1711,20 @@ export function FinanceProvider({ children }) {
           setError(recErr.message);
           return null;
         }
-        const saved = fromDbRecurring(data);
+        const saved = normalizeRecurring({
+          ...fromDbRecurring(data),
+          frequency: draft.frequency,
+          interval_days: draft.interval_days,
+          next_due_date: draft.next_due_date,
+        });
+        writeRecurringMetaEntry(saved.id, saved);
         setRecurringRules((curr) =>
           curr.map((r) => (r.id === draft.id ? saved : r)).sort((a, b) => a.due_day - b.due_day)
         );
         return saved;
       }
 
+      writeRecurringMetaEntry(draft.id, draft);
       persistKey(RECURRING_KEY, nextRules);
       return draft;
     },
@@ -1628,6 +1741,7 @@ export function FinanceProvider({ children }) {
       if (!updated) return;
 
       setRecurringRules(nextRules);
+      writeRecurringMetaEntry(id, updated);
 
       if (isRemote && user) {
         const { error: recErr } = await supabase
@@ -1639,6 +1753,7 @@ export function FinanceProvider({ children }) {
             category: updated.category,
             due_day: updated.due_day,
             last_paid_month: updated.last_paid_month,
+            is_active: updated.active,
           })
           .eq('id', id)
           .eq('user_id', user.id);
@@ -1657,6 +1772,7 @@ export function FinanceProvider({ children }) {
       setError(null);
       const nextRules = recurringRules.filter((r) => r.id !== id);
       setRecurringRules(nextRules);
+      deleteRecurringMetaEntry(id);
 
       if (isRemote && user) {
         const { error: recErr } = await supabase
@@ -1693,7 +1809,21 @@ export function FinanceProvider({ children }) {
         recurring_rule_id: rule.id,
       });
 
-      await updateRecurringRule(rule.id, { last_paid_month: currentMonth });
+      if (rule.frequency === 'weekly' || rule.frequency === 'custom') {
+        const stepDays = rule.frequency === 'weekly' ? 7 : Math.max(1, Number(rule.interval_days) || 30);
+        const currentDue = getNextDueInfo(rule).isoDate;
+        const nextDue = addDaysLocal(currentDue, stepDays);
+        await updateRecurringRule(rule.id, {
+          next_due_date: nextDue,
+          due_day: Math.min(31, Math.max(1, Number(nextDue.slice(8, 10)) || 1)),
+        });
+        return;
+      }
+
+      await updateRecurringRule(rule.id, {
+        last_paid_month: currentMonth,
+        next_due_date: null,
+      });
     },
     [accounts, addTransaction, updateRecurringRule, currentMonth]
   );
@@ -1701,7 +1831,20 @@ export function FinanceProvider({ children }) {
   const markRecurringAlreadyPaid = useCallback(
     async (rule) => {
       if (!rule?.id) return;
-      await updateRecurringRule(rule.id, { last_paid_month: currentMonth });
+      if (rule.frequency === 'weekly' || rule.frequency === 'custom') {
+        const stepDays = rule.frequency === 'weekly' ? 7 : Math.max(1, Number(rule.interval_days) || 30);
+        const currentDue = getNextDueInfo(rule).isoDate;
+        const nextDue = addDaysLocal(currentDue, stepDays);
+        await updateRecurringRule(rule.id, {
+          next_due_date: nextDue,
+          due_day: Math.min(31, Math.max(1, Number(nextDue.slice(8, 10)) || 1)),
+        });
+        return;
+      }
+      await updateRecurringRule(rule.id, {
+        last_paid_month: currentMonth,
+        next_due_date: null,
+      });
     },
     [updateRecurringRule, currentMonth]
   );
@@ -1821,7 +1964,7 @@ export function FinanceProvider({ children }) {
       setError(null);
       const nextAccounts = (backup.accounts ?? []).map(normalizeAccount).filter((a) => !a.archived);
       const nextTransactions = sortTransactions((backup.transactions ?? []).map(normalizeTransaction));
-      const nextRecurring = (backup.recurring_rules ?? []).map(normalizeRecurring).filter((r) => r.active);
+      const nextRecurring = (backup.recurring_rules ?? []).map(normalizeRecurring);
       const nextBudgets = ensureBucketRows(backup.budgets ?? [], currentMonth);
       const nextSnapshots =
         Array.isArray(backup.net_worth_snapshots) && backup.net_worth_snapshots.length > 0
@@ -1866,6 +2009,7 @@ export function FinanceProvider({ children }) {
       localStorage.removeItem(SNAPSHOTS_KEY);
       localStorage.removeItem(TRANSACTIONS_KEY);
       localStorage.removeItem(RECURRING_KEY);
+      localStorage.removeItem(RECURRING_META_KEY);
       localStorage.removeItem(BUDGETS_KEY);
       localStorage.removeItem(CREDIT_LIMIT_MIGRATION_KEY);
       localStorage.removeItem(VAULT_MIGRATION_KEY);
